@@ -1,0 +1,43 @@
+{
+  "name": "prompt-ahead",
+  "version": "0.5.1",
+  "description": "Suggests the rest of what you type (Haiku, dim text, Tab takes it), your answer when Claude asks you something, and rewrites the draft into a better prompt on ⌃G.",
+  "userConfig": {
+    "enabled": {
+      "type": "boolean",
+      "title": "Suggest while typing",
+      "description": "Off: no suggestions and no model calls.",
+      "default": true
+    },
+    "emptyBox": {
+      "type": "boolean",
+      "title": "Suggest in the empty box after a turn",
+      "description": "After a reply that asks you something, your likely answer waits in the empty box (Tab takes it). After other replies the box stays empty and one cheap call keeps the cache warm. /suggest works either way.",
+      "default": true
+    },
+    "model": {
+      "type": "string",
+      "title": "Model",
+      "description": "Full model id for the suggestions. Haiku 4.5 answered in about 540 ms; Haiku 5.5 thinks first through this API and took about 900 ms (2026-10-22).",
+      "default": "claude-haiku-4-5"
+    },
+    "fallbackModel": {
+      "type": "string",
+      "title": "Fallback model",
+      "description": "Used for the rest of the session once the model above is refused, as when it is retired. Empty: none.",
+      "default": "claude-haiku-5-5"
+    },
+    "debug": {
+      "type": "boolean",
+      "title": "Debug log",
+      "description": "Write every prompt, model reply, suggestion and what you sent to ~/.claude/prompt-ahead-debug/, one file per session. Holds your drafts in plain text; /ahead clear empties the files.",
+      "default": false
+    },
+    "improveModel": {
+      "type": "string",
+      "title": "Prompt improver model",
+      "description": "Model for ⌃G. Falls back to claude-haiku-4-5 when refused. claude-sonnet-5-5 writes better and takes longer.",
+      "default": "claude-haiku-4-5"
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "prompt-ahead",
+  "description": "prompt-ahead: dim-text suggestions while you type, the next prompt after a question, and a prompt improver on Ctrl+G.",
+  "owner": {
+    "name": "hodkovickybuh"
+  },
+  "plugins": [
+    {
+      "name": "prompt-ahead",
+      "source": "./"
+    }
+  ]
+}

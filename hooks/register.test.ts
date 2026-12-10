@@ -1,0 +1,641 @@
+import type { FsEntry, On, PromptEditInput, PromptEditResult, SessionMessage } from 'claude-code'
+import type { Engine } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
+import { clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, cutPhrase, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
+
+const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+
+type World = { refuseFill?: () => boolean; history?: string[]; replies?: string[]; rows?: SessionMessage[]; fork?: string; isForkEmpty?: boolean; rateLimits?: { kind: string; percentUsed: number }[] }
+
+const row = (role: 'user' | 'assistant', text: string): SessionMessage => ({ role, text, toolUses: [] })
+
+async function begin($: Engine, on: On, world: World = {}) {
+  const clock = mock.clock(on)
+  const calls: { model: string; prompt: string; system?: string; maxTokens?: number }[] = []
+  const toasts: string[] = []
+  const forks: string[] = []
+  const files = new Map<string, string>()
+  if (world.history !== undefined)
+    files.set('/home/me/.claude/history.jsonl', world.history.map(display => JSON.stringify({ display })).join('\n'))
+  let box = ''
+  on('turn.complete', ($, e) => ({ text: e.answer }))
+  on('prompt.submit', ($, e) => ({ text: e.text }))
+  on('model.fork', ($, e) => {
+    forks.push(e.prompt)
+    if (world.isForkEmpty) return { value: { isAnswered: false, reason: 'nothing-to-fork' } }
+    return { value: { isAnswered: true, text: world.fork ?? 'run the tests', usage } }
+  })
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000 }, rateLimits: world.rateLimits ?? [] } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+  on('env.get', () => ({ value: '/home/me' }))
+  on('fs.write', ($, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('fs.exists', ($, e) => ({ value: [...files.keys()].some(path => path.startsWith(e.path)) }))
+  on('fs.stat', ($, e) => ({ value: { kind: 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: 0, isLink: false } }))
+  on('fs.read', ($, e) => ({ value: files.get(e.path) ?? '' }))
+  on('fs.list', ($, e) => {
+    const entries: FsEntry[] = [...files.keys()].filter(path => path.startsWith(e.path)).map(path => ({ name: path.split('/').pop() ?? '', kind: 'file', size: 0, mtimeMs: 0, isLink: false }))
+    return { value: entries }
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('command.register', ($, e) => ({ value: { command: e.name } }))
+  on('session.messages', () => ({ value: world.rows ?? [] }))
+  on('model.complete', ($, e) => {
+    calls.push({ model: e.model, prompt: e.prompt, maxTokens: e.maxTokens, ...(e.system !== undefined && { system: e.system }) })
+    const reply = world.replies?.[calls.length - 1] ?? 'NONE'
+    if (reply === 'refused')
+      return { value: { isAnswered: false, reason: 'api-error', status: 404, error: 'model_not_found', usage } }
+    return { value: { isAnswered: true, text: reply, usage } }
+  })
+  // The editor: applies the splice, and the box reads back what it holds.
+  on('prompt.edit', ($, e) => {
+    box = e.text.slice(0, e.start) + e.inputText + e.text.slice(e.end)
+    return { text: box, cursor: e.start + e.inputText.length }
+  })
+  on('prompt.read', () => ({ value: { text: box, cursor: box.length } }))
+  // $.prompt.paint: the ghost drawn between keys, dropped at the next change.
+  let painted: string | undefined
+  on('prompt.paint', ($, e) => {
+    const isPainted = e.text === box
+    if (isPainted) painted = e.decorations.find(d => d.virtualText !== undefined)?.virtualText
+    return { value: { isPainted, text: box, cursor: box.length } }
+  })
+  on('prompt.fill', ($, e) => {
+    if (world.refuseFill?.()) return { isFilled: false, refusal: 'test' }
+    box = e.mode === 'replace' ? e.text : box + e.text
+    return { isFilled: true }
+  })
+  const setBox = (text: string) => { box = text }
+  on('prompt.suggest', () => ({ isShown: box === '' }))
+  on('ui.toast', ($, e) => {
+    toasts.push(String(e.text))
+    return { value: undefined }
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await clock.settle()
+  // A key: the editor's answer, then the replies of the calls it started land.
+  const key = async (e: PromptEditInput) => {
+    painted = undefined
+    const r = await edit($, e)
+    await clock.advance(150)
+    await clock.settle()
+    return ghostOf(r) ?? painted
+  }
+  return { calls, toasts, forks, files, clock, box: () => box, setBox, key, painted: () => painted }
+}
+
+// One character typed at the end of the draft `text`.
+function type(text: string, input: string): PromptEditInput {
+  const at = text.length
+  return { origin: { kind: 'composer' }, key: { key: input }, text, cursor: at, start: at, end: at, inputText: input }
+}
+// The test engine raises prompt.edit as the composer does; its typings
+// leave the composer's own events off the prompt noun.
+type Composer = { edit: (e: PromptEditInput) => Promise<PromptEditResult> }
+const edit = ($: Engine, e: PromptEditInput) => ($.prompt as unknown as Composer).edit(e)
+const ghostOf = (r: PromptEditResult) => r.decorations?.find(d => d.virtualText !== undefined)?.virtualText
+
+test('suggests the rest of the draft, with the conversation as context', async ($, on) => {
+  const w = await begin($, on, {
+    replies: ['tests'],
+    rows: [row('user', 'fix the login bug'), row('assistant', 'Fixed it. Want me to run the tests?')],
+  })
+  // The key is answered at once, before the model replied.
+  const r = await edit($, type('run the', ' '))
+  expect(r.text).toBe('run the ')
+  expect(ghostOf(r)).toBe(undefined)
+  await w.clock.advance(0)
+  await w.clock.settle()
+  expect(w.painted()).toBe('tests')
+  expect(w.calls.length).toBe(1)
+  expect(w.calls[0]?.model).toBe('claude-haiku-4-5')
+  expect(w.calls[0]?.system).toBe(SYSTEM)
+  expect(w.calls[0]?.prompt).toBe(
+    '<earlier_messages_from_person>\n1. fix the login bug\n</earlier_messages_from_person>\n\n'
+      + '<assistant_last_reply>\nFixed it. Want me to run the tests?\n</assistant_last_reply>\n\n'
+      + '<message>run the <|cursor|></message>',
+  )
+})
+
+test('typing what it suggested keeps the rest without asking again', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests now'] })
+  await w.key(type('run the', ' '))
+  const r = await edit($, type('run the ', 't'))
+  expect(ghostOf(r)).toBe('ests now')
+  expect(w.calls.length).toBe(1)
+})
+
+test('keys typed while the reply is on its way: it lands as the rest of what was typed', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests now'] })
+  await edit($, type('run the', ' '))
+  await edit($, type('run the ', 't'))
+  await edit($, type('run the t', 'e'))
+  await w.clock.advance(0)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(1)
+  expect(w.calls[0]?.prompt).toContain('<message>run the <|cursor|></message>')
+  expect(w.painted()).toBe('sts now')
+})
+
+test('a reply that no longer fits is dropped and the box as it stands is asked', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests', 'docs'] })
+  await edit($, type('run the', ' '))
+  await edit($, type('run the ', 'd'))
+  await w.clock.advance(0)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(2)
+  expect(w.calls[1]?.prompt).toContain('<message>run the <|cursor|></message>\nThe next word starts with "d".')
+  expect(w.painted()).toBe('ocs')
+})
+
+test('typing fast: fewer calls than keys, and the last draft is always asked', async ($, on) => {
+  const w = await begin($, on, { replies: ['NONE', 'NONE', 'NONE', 'NONE'] })
+  await edit($, type('run the', ' '))
+  await edit($, type('run the ', 'a'))
+  await edit($, type('run the a', 'b'))
+  await edit($, type('run the ab', 'c'))
+  for (let i = 0; i < 4; i++) {
+    await w.clock.advance(250)
+    await w.clock.settle()
+  }
+  expect(w.calls.length).toBeLessThan(4)
+  expect(w.calls.at(-1)?.prompt).toContain('The next word starts with "abc".')
+})
+
+async function tab($: Engine) {
+  return $.command.run({ command: TAKE, args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+}
+
+test('Tab, through ahead-take, puts the whole suggestion in the box', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests now'] })
+  await w.key(type('run the', ' '))
+  const answer = await tab($)
+  expect(answer.text).toBe(undefined)
+  expect(w.box()).toBe('run the tests now')
+  // Taken: another Tab finds nothing.
+  await tab($)
+  expect(w.box()).toBe('run the tests now')
+})
+
+test('Tab takes nothing once the box moved away from the suggestion', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests'] })
+  await w.key(type('run the', ' '))
+  w.setBox('something else')
+  await tab($)
+  expect(w.box()).toBe('something else')
+})
+
+test('Tab in an empty box takes the suggestion shown there', async ($, on) => {
+  const w = await begin($, on)
+  await $.prompt.suggest({ text: 'commit this', origin: { kind: 'suggestion' } } as Parameters<typeof $.prompt.suggest>[0])
+  await tab($)
+  expect(w.box()).toBe('commit this')
+})
+
+test('Tab fills the empty-box suggestion again once the box is emptied', async ($, on) => {
+  const w = await begin($, on)
+  await $.prompt.suggest({ text: 'commit this', origin: { kind: 'suggestion' } } as Parameters<typeof $.prompt.suggest>[0])
+  await tab($)
+  expect(w.box()).toBe('commit this')
+  w.setBox('')
+  await tab($)
+  expect(w.box()).toBe('commit this')
+})
+
+test('a turn forgets the empty-box suggestion', async ($, on) => {
+  const w = await begin($, on)
+  await $.prompt.suggest({ text: 'commit this', origin: { kind: 'suggestion' } } as Parameters<typeof $.prompt.suggest>[0])
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await tab($)
+  expect(w.box()).toBe('')
+})
+
+test('a key that does not match clears it at once and the next one asks again', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests', 'NONE'] })
+  await w.key(type('run the', ' '))
+  const cleared = await edit($, type('run the ', 'x'))
+  expect(ghostOf(cleared)).toBe(undefined)
+  await w.clock.advance(150)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(2)
+})
+
+test('stays quiet on NONE, slash commands, short drafts and deletions mid-draft', async ($, on) => {
+  const w = await begin($, on, { replies: ['NONE'] })
+  expect(await w.key(type('run the', ' '))).toBe(undefined)
+  expect(w.calls.length).toBe(1)
+  await w.key(type('/comp', 'a'))
+  await w.key(type('a', 'b'))
+  // A deletion in the middle asks nothing; one at the end asks for the rest.
+  await w.key({ origin: { kind: 'composer' }, key: { key: 'backspace' }, text: 'run the', cursor: 2, start: 1, end: 2, inputText: '' })
+  expect(w.calls.length).toBe(1)
+  await w.clock.advance(250)
+  await w.key({ origin: { kind: 'composer' }, key: { key: 'backspace' }, text: 'run the', cursor: 7, start: 6, end: 7, inputText: '' })
+  expect(w.calls.length).toBe(2)
+})
+
+test('falls back to Haiku 5.5 once the model is refused', async ($, on) => {
+  const w = await begin($, on, { replies: ['refused', 'tests', 'NONE'] })
+  expect(await w.key(type('run the', ' '))).toBe('tests')
+  expect(w.calls.map(c => c.model)).toEqual(['claude-haiku-4-5', 'claude-haiku-5-5'])
+  expect(w.toasts.length).toBe(1)
+  await w.key(type('run the ', 'x'))
+  expect(w.calls[2]?.model).toBe('claude-haiku-5-5')
+})
+
+test('off in /config: no calls', { options: { enabled: false } }, async ($, on) => {
+  const w = await begin($, on, { replies: ['tests'] })
+  expect(await w.key(type('run the', ' '))).toBe(undefined)
+  expect(w.calls.length).toBe(0)
+})
+
+test('/ahead reports the session so far', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests'] })
+  await w.key(type('run the', ' '))
+  await tab($)
+  const answer = await $.command.run({ command: COMMAND, args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+  expect(answer.text).toContain('Asked 1 times: 1 suggestions')
+  expect(answer.text).toContain('in the draft: 1 shown, 1 taken with Tab')
+})
+
+test('readContext keeps what the person typed and the last reply', () => {
+  const rows: SessionMessage[] = [
+    row('user', 'This session is being continued from a previous conversation that ran out of context.'),
+    row('user', '<command-name>/compact</command-name>'),
+    row('user', 'first prompt<system-reminder>noise</system-reminder>'),
+    row('assistant', 'Working on it.'),
+    { role: 'user', text: '', toolUses: [], toolResults: [] },
+    row('assistant', ''),
+    row('user', 'x'.repeat(400)),
+    row('assistant', 'Done. ' + 'y'.repeat(2100)),
+  ]
+  const context = readContext(rows)
+  expect(context.earlier).toEqual(['first prompt', 'x'.repeat(300)])
+  expect(context.reply).toBe('y'.repeat(2000))
+})
+
+test('userPrompt leaves out empty context', () => {
+  expect(userPrompt({ earlier: [], reply: '' }, 'hi ')).toBe('<message>hi <|cursor|></message>')
+})
+
+test('parse takes one line as typed', () => {
+  expect(parse('NONE', 'a')).toBe(undefined)
+  expect(parse('"the tests"', 'run ')).toBe('the tests')
+  expect(parse('run the tests', 'run ')).toBe('the tests')
+  expect(parse(' tests\nmore', 'run the ')).toBe('tests')
+  expect(parse('run the tests', 'run')).toBe(' the tests')
+  expect(parse(`${'word '.repeat(40)}`, 'a ')?.length).toBeLessThanOrEqual(160)
+})
+
+const answered = { answer: 'Fixed.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' } as const
+
+async function endTurn($: Engine, w: Awaited<ReturnType<typeof begin>>) {
+  await $.turn.start({ text: 'fix it', turnId: 't1' })
+  await $.turn.complete(answered)
+  await w.clock.advance(0)
+  await w.clock.settle()
+}
+
+async function send($: Engine, text: string) {
+  return $.prompt.submit({ text, origin: { kind: 'composer' } } as Parameters<typeof $.prompt.submit>[0])
+}
+
+async function ahead($: Engine, args = '') {
+  return $.command.run({ command: COMMAND, args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+}
+
+test('after a turn the empty box gets a suggestion from Haiku, and Tab takes it', async ($, on) => {
+  const w = await begin($, on, { replies: ['run the tests'], rows: [row('user', 'fix the login bug'), row('assistant', 'Fixed it. Want me to run the tests?')] })
+  await endTurn($, w)
+  expect(w.forks.length).toBe(0)
+  // The same system prompt and cached blocks as the calls while typing.
+  expect(w.calls[0]?.system).toBe(SYSTEM)
+  expect(w.calls[0]?.prompt).toContain(NEXT_TASK)
+  await tab($)
+  expect(w.box()).toBe('run the tests')
+})
+
+test('no empty-box suggestion past a rate limit, or with the setting off', async ($, on) => {
+  const w = await begin($, on, { rateLimits: [{ kind: 'seven_day', percentUsed: 100 }] })
+  await endTurn($, w)
+  expect(w.calls.length).toBe(0)
+})
+
+test('emptyBox off: no suggestion after a turn', { options: { emptyBox: false } }, async ($, on) => {
+  const w = await begin($, on)
+  await endTurn($, w)
+  expect(w.calls.length).toBe(0)
+})
+
+test('/suggest asks with the on-demand prompt and shows the result', async ($, on) => {
+  const w = await begin($, on)
+  await $.command.run({ command: SUGGEST, args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+  await w.clock.advance(0)
+  await w.clock.settle()
+  expect(w.forks).toEqual([ON_DEMAND_PROMPT])
+  await tab($)
+  expect(w.box()).toBe('run the tests')
+})
+
+test('/suggest may answer with a question; after a turn a question is dropped', async ($, on) => {
+  const w = await begin($, on, { fork: 'why did 8 requests stay open?' })
+  expect(ON_DEMAND_PROMPT).not.toContain("isn't obvious")
+  expect(ON_DEMAND_PROMPT).toContain('give your best guess')
+  await $.command.run({ command: SUGGEST, args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+  await w.clock.advance(0)
+  await w.clock.settle()
+  await tab($)
+  expect(w.box()).toBe('why did 8 requests stay open?')
+  expect(clean('why did 8 requests stay open?')).toBe(undefined)
+})
+
+test('/suggest says why nothing came back', async ($, on) => {
+  const w = await begin($, on, { isForkEmpty: true })
+  await $.command.run({ command: SUGGEST, args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+  await w.clock.advance(0)
+  await w.clock.settle()
+  expect(w.toasts).toEqual(['No suggestion: nothing to fork yet, send a message first'])
+})
+
+test('sending scores the suggestions shown for it', async ($, on) => {
+  const w = await begin($, on, { replies: ['run the tests now please', 'tests now'], rows: [row('user', 'fix it'), row('assistant', 'Fixed. Want me to run the tests?')] })
+  await endTurn($, w)
+  await w.key(type('run the', ' '))
+  await send($, 'run the tests now please')
+  const report = (await ahead($)).text ?? ''
+  expect(report).toContain('in the draft: 1 shown, 0 taken with Tab; against what you sent: 1 whole right')
+  expect(report).toContain('empty box: 1 shown, 0 taken with Tab; against what you sent: 1 whole right')
+})
+
+test('judge compares what was suggested with what was sent', () => {
+  expect(judge({ kind: 'draft', draft: 'run the', rest: ' tests' }, 'run the tests')).toBe('whole')
+  expect(judge({ kind: 'draft', draft: 'run the', rest: ' tests now' }, 'run the tests later')).toBe('first word')
+  expect(judge({ kind: 'draft', draft: 'run the', rest: ' docs' }, 'run the tests')).toBe('miss')
+  expect(judge({ kind: 'draft', draft: 'run the', rest: ' tests' }, 'please run the tests')).toBe('draft changed')
+  expect(judge({ kind: 'empty', draft: '', rest: 'commit this' }, 'Commit this')).toBe('whole')
+})
+
+test('the debug log is off unless asked for', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests'] })
+  await edit($, type('run the', ' '))
+  await w.clock.advance(5000)
+  expect(w.files.size).toBe(0)
+})
+
+test('the debug log records asks and what was sent, and /ahead clear empties it', { options: { debug: true } }, async ($, on) => {
+  const w = await begin($, on, { replies: ['tests'] })
+  await w.key(type('run the', ' '))
+  await send($, 'run the tests')
+  await w.clock.advance(2000)
+  await w.clock.settle()
+  const [path, text] = [...w.files.entries()][0] ?? ['', '']
+  expect(path.startsWith('/home/me/.claude/prompt-ahead-debug/')).toBe(true)
+  const events = text.trim().split('\n').map(line => JSON.parse(line).event)
+  expect(events).toEqual(['start', 'context', 'ask', 'sent'])
+  expect((await ahead($, 'clear')).text).toContain('Emptied 1 debug log')
+  expect(w.files.get(path)).toBe('')
+})
+
+test('clean keeps short prompts and strips wrappers', () => {
+  expect(clean('<suggestion>commit this</suggestion>')).toBe('commit this')
+  expect(clean('Suggestion: push it')).toBe('push it')
+  expect(clean('yes')).toBe('yes')
+  expect(clean('maybe')).toBe(undefined)
+  expect(clean('Let me run the tests')).toBe(undefined)
+})
+
+test('parse answers from the start of the word being typed, never glues words', () => {
+  expect(parse('check the design', 'can you chec')).toBe('k the design')
+  expect(parse('check the design', 'can you check')).toBe(' the design')
+  expect(parse('the design', 'can you check ')).toBe('the design')
+  expect(parse('kimi or claude', 'is it ki')).toBe('mi')
+  expect(parse('Kimi', 'is it ki')).toBe('mi')
+  // A reply for another word is dropped, never glued on.
+  expect(parse('mi or claude', 'is it ki')).toBe(undefined)
+  expect(parse('the design', 'can you check')).toBe(undefined)
+})
+
+test('readHistory keeps typed prompts, newest first, once, and never a key', () => {
+  const raw = ['push it', '/ahead', 'is it really everything??', 'here FAKE_TOKEN_FOR_TESTS_0123456789abcdef', 'Push it', 'two\nlines', 'withthe typo']
+    .map(display => JSON.stringify({ display })).join('\n')
+  const h = readHistory(raw)
+  expect(h.prompts).toEqual(['withthe typo', 'Push it', 'is it really everything??'])
+  expect(h.style).toContain('- is it really everything??')
+  expect(h.style).not.toContain('FAKE_TOKEN')
+  expect(fromHistory(h.prompts, 'is it r')).toBe('eally everything??')
+  expect(fromHistory(h.prompts, 'is i')).toBe(undefined)
+})
+
+test('a long draft that starts like a past prompt is filled at once, with no call', async ($, on) => {
+  const w = await begin($, on, { history: ['ship it live on example.com please'] })
+  const r = await edit($, type('ship it live on', ' '))
+  expect(ghostOf(r)).toBe('example.com please')
+  await w.clock.advance(0)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(0)
+})
+
+test('a short history match shows at once and the model may replace it', async ($, on) => {
+  const w = await begin($, on, { history: ['ship it now'], replies: ['ship it live'] })
+  expect(await w.key(type('ship ', 'i'))).toBe('t live')
+  expect(w.calls.length).toBe(1)
+})
+
+test('the past prompts lead every call, marked for the cache', async ($, on) => {
+  const w = await begin($, on, { history: ['push it'], replies: ['tests'] })
+  await w.key(type('run the', ' '))
+  expect(w.calls[0]?.prompt).toContain('<examples_of_messages_they_typed>')
+})
+
+test('the model gets the draft up to the last space and the letters typed', () => {
+  expect(userPrompt({ earlier: [], reply: '' }, 'is it fu')).toBe('<message>is it <|cursor|></message>\nThe next word starts with "fu".')
+  expect(userPrompt({ earlier: [], reply: '' }, 'is it ')).toBe('<message>is it <|cursor|></message>')
+})
+
+test('after Tab it asks at once for what comes next', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests', 'and push'] })
+  await w.key(type('run the', ' '))
+  await tab($)
+  await w.clock.advance(0)
+  await w.clock.settle()
+  expect(w.box()).toBe('run the tests')
+  expect(w.calls[1]?.prompt).toContain('<message>run the <|cursor|></message>\nThe next word starts with "tests".')
+})
+
+test('a draft that holds a key is never sent', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests'] })
+  await w.key(type('use FAKE_TOKEN_FOR_TESTS_0123456789abc', ' '))
+  expect(w.calls.length).toBe(0)
+})
+
+test('parse drops NONE with punctuation and never cuts to a lone space', () => {
+  expect(parse('None.', 'can you ')).toBe(undefined)
+  expect(parse(' ' + 'x'.repeat(200), 'a ')).toBe('x'.repeat(160))
+})
+
+test('a refused Tab leaves the suggestion takeable', async ($, on) => {
+  let refuse = true
+  const w = await begin($, on, { replies: ['tests'], refuseFill: () => refuse })
+  await w.key(type('run the', ' '))
+  await tab($)
+  expect(w.box()).toBe('run the ')
+  refuse = false
+  await tab($)
+  expect(w.box()).toBe('run the tests')
+})
+
+async function improveKey($: Engine, w: Awaited<ReturnType<typeof begin>>) {
+  await $.command.run({ command: IMPROVE, args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
+  await w.clock.advance(0)
+  await w.clock.settle()
+}
+
+test('covers: a call answers the rest of its last word, not past a space', () => {
+  expect(covers('is it ', 'is it fu')).toBe(true)
+  expect(covers('is it f', 'is it fu')).toBe(true)
+  expect(covers('is it ', 'is it fu ')).toBe(false)
+  expect(covers('is it fu', 'is it f')).toBe(false)
+})
+
+test('a burst of keys mid-word costs one call, sent once the keys pause', async ($, on) => {
+  const w = await begin($, on, { replies: ['NONE', 'NONE'] })
+  await edit($, type('run th', 'e'))
+  await edit($, type('run the', 'x'))
+  await edit($, type('run thex', 'y'))
+  await w.clock.advance(50)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(0)
+  await w.clock.advance(150)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(1)
+  expect(w.calls[0]?.prompt).toContain('The next word starts with "thexy".')
+})
+
+test('after a space the call goes at once, and covers the next word', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests now'] })
+  await edit($, type('run the', ' '))
+  await edit($, type('run the ', 't'))
+  await edit($, type('run the t', 'e'))
+  await w.clock.advance(300)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(1)
+  expect(w.painted()).toBe('sts now')
+})
+
+test('⌃G rewrites the draft, and again gives the draft back', async ($, on) => {
+  const w = await begin($, on, { replies: ['Fix the login bug and run the tests.'] })
+  w.setBox('fix login bug n run tests')
+  await improveKey($, w)
+  expect(w.calls[0]?.system).toBe(IMPROVE_SYSTEM)
+  expect(w.calls[0]?.prompt).toContain('<draft>\nfix login bug n run tests\n</draft>')
+  expect(w.box()).toBe('Fix the login bug and run the tests.')
+  await improveKey($, w)
+  expect(w.box()).toBe('fix login bug n run tests')
+})
+
+test('⌃G strips em and en dashes, and sends no empty draft or key', async ($, on) => {
+  const w = await begin($, on, { replies: ['Ship it \u2014 then check prices \u2013 all of them.'] })
+  await improveKey($, w)
+  expect(w.calls.length).toBe(0)
+  w.setBox('use FAKE_TOKEN_FOR_TESTS_0123456789abc now')
+  await improveKey($, w)
+  expect(w.calls.length).toBe(0)
+  w.setBox('ship it then check prices')
+  await improveKey($, w)
+  expect(w.box()).toBe('Ship it, then check prices, all of them.')
+})
+
+test('isAskable skips shell lines, mentions, paths, links and long tokens', () => {
+  expect(isAskable('run the tests')).toBe(true)
+  expect(isAskable('!git status')).toBe(false)
+  expect(isAskable('look at @src/ma')).toBe(false)
+  expect(isAskable('open ~/Proj')).toBe(false)
+  expect(isAskable('see https://exa')).toBe(false)
+  expect(isAskable('a ' + 'x'.repeat(41))).toBe(false)
+})
+
+test('a long pasted draft sends only its end', () => {
+  const part = messagePart('x'.repeat(5000) + ' and then ')
+  expect(part.length).toBeLessThan(1100)
+  expect(part).toContain('…')
+})
+
+test('a model that keeps failing pauses asking, and says so once', async ($, on) => {
+  const w = await begin($, on, { replies: ['refused', 'refused', 'refused', 'refused', 'refused', 'refused'] })
+  for (const word of ['one ', 'two ', 'three ', 'four ', 'five ']) await w.key(type(`run ${word}`, 'x '))
+  expect(w.toasts.filter(t => t.includes('paused')).length).toBe(1)
+  const before = w.calls.length
+  await w.key(type('run six', ' '))
+  expect(w.calls.length).toBe(before)
+})
+
+test('parse drops the model talking about the task', () => {
+  expect(parse('I cannot confidently complete this message. The text appears to be fragmentary', 'fix teh ')).toBe(undefined)
+  expect(parse("Sorry, I can't predict this", 'so ')).toBe(undefined)
+  expect(parse('check the deploy', 'can you ')).toBe('check the deploy')
+  expect(parse('cannot wait to ship it', 'i ')).toBe('cannot wait to ship it')
+})
+
+test('cutPhrase stops at the end of the phrase, not at a dot in a path', () => {
+  expect(cutPhrase('wanted right??? can you check')).toEqual({ text: 'wanted right', isCut: true })
+  expect(cutPhrase('open pr and merge it')).toEqual({ text: 'open pr', isCut: true })
+  expect(cutPhrase('fix hooks/register.ts now')).toEqual({ text: 'fix hooks/register.ts now', isCut: false })
+  expect(cutPhrase('see example.com, then ship')).toEqual({ text: 'see example.com', isCut: true })
+  expect(cutPhrase('?? can you')).toEqual({ text: '?? can you', isCut: false })
+  expect(parse('check the deploy, then push', 'can you ')).toBe('check the deploy')
+})
+
+test('parsePartial draws whole words only, and knows when the phrase is done', () => {
+  expect(parsePartial('check', 'can you ')).toBe(undefined)
+  expect(parsePartial('check the dep', 'can you ')).toEqual({ rest: 'check the', isFinal: false })
+  expect(parsePartial('check the deploy, then', 'can you ')).toEqual({ rest: 'check the deploy', isFinal: true })
+  expect(parsePartial('check it\nmore', 'can you ')).toEqual({ rest: 'check it', isFinal: true })
+  expect(parsePartial('NONE', 'can you ')).toBe(undefined)
+  expect(parsePartial('I cannot complete ', 'so ')).toBe(undefined)
+  expect(parsePartial('deploy now', 'can you chec')).toBe(undefined)
+})
+
+test('parse drops the model describing its own task', () => {
+  expect(parse("I need to follow the user's style from the examples. Looking at", 'ask me if i')).toBe(undefined)
+  expect(parse('Looking at the examples, they would', 'so ')).toBe(undefined)
+  expect(parse('need to check the user table', 'i ')).toBe('need to check the user table')
+})
+
+test('a history fill stops at the end of the phrase', () => {
+  expect(fromHistory(['why is the design ugly??? it is the worst'], 'why is the ')).toBe('design ugly')
+  expect(fromHistory(['is it live??'], 'is it ')).toBe('live??')
+})
+
+test('⌃G never puts an answer to the draft in the box', async ($, on) => {
+  expect(isNotRewrite('I need more details. What code or repository should I work with?')).toBe(true)
+  expect(isNotRewrite('Fix the login bug.\n\nPlease clarify which branch.')).toBe(true)
+  expect(isNotRewrite('Can you check why the tests fail?')).toBe(false)
+  expect(isNotRewrite('I see the button but cannot click it.')).toBe(false)
+  const w = await begin($, on, { replies: ['I need more details. What code or repository should I work with?'] })
+  w.setBox('pls make the rebase thing work n test it')
+  await improveKey($, w)
+  expect(w.box()).toBe('pls make the rebase thing work n test it')
+  expect(w.toasts.some(t => t.includes('answered instead of rewriting'))).toBe(true)
+})
+
+test('after a reply that asks nothing, no guess is shown but the cache is warmed', async ($, on) => {
+  const w = await begin($, on, { replies: ['run the tests'], rows: [row('user', 'fix the login bug'), row('assistant', 'Fixed the login bug in auth.ts.')] })
+  await endTurn($, w)
+  expect(w.calls.length).toBe(1)
+  expect(w.calls[0]?.maxTokens).toBe(1)
+  expect(w.calls[0]?.system).toBe(SYSTEM)
+  await tab($)
+  expect(w.box()).toBe('')
+})
+
+test('isAsking: a question or an offer at the end of the reply', () => {
+  expect(isAsking('Done. Ship it live on example.com?')).toBe(true)
+  expect(isAsking('Bubble 1 is on your clipboard. Say "2" for the next one.')).toBe(true)
+  expect(isAsking('Want me to open the PR now.')).toBe(true)
+  expect(isAsking('Fixed it, see https://x.com/a?b=1 for the build.')).toBe(false)
+  expect(isAsking('All 53 tests pass.')).toBe(false)
+})
