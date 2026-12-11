@@ -71,7 +71,9 @@ const DEFAULT_FALLBACK = 'claude-haiku-5-5'
 // empty box's next message (B). The prompt cache keys on the system prompt
 // first, so with one, the empty-box call after each turn writes the cache the
 // calls while typing then read. Tuned on 240 drafts cut from real Claude Code
-// sessions: whole suggestions right 43 (0.4.x prompt: 17), median 0.64 s.
+// sessions. 0.5 stopped it at the end of the phrase (about 4 words): no better at
+// the words they type next, and people who had taken whole sentences with Tab
+// stopped taking it. Since 0.8 it writes the rest of the message (about 13).
 export const SYSTEM = `You predict what a person types next in Claude Code, an AI coding agent that works in their terminal. You get examples of messages they typed before, their earlier messages in this conversation (oldest first) and the agent's last reply. Then one of two tasks:
 
 A. <message>their draft<|cursor|></message> asks you to finish the message they are typing. When they are in the middle of a word you are told the letters it starts with. Reply with the rest of their message, starting with that word written out in full, the letters they typed included.
@@ -82,11 +84,11 @@ How people write to a coding agent:
 - They name what the conversation already named: files, paths, functions, branches, PR numbers, commands, tools, people. Use those exact names. Never invent a name, path or number the conversation does not hold.
 - Their usual asks: check or verify it, is it working or live, show me or preview it, run the tests, fix the error, commit, push, open a PR, merge or ship it, deploy, revert, explain why, then the next item they mentioned earlier.
 
-Write it exactly as they would type it: their casing, punctuation, spelling and typos, language and tone (the examples show them). In task A, finish only the phrase they are in: stop where it ends, before a comma, a question mark or a full stop, and before an "and", "but", "so", "also" or "like" that starts a new thought. Usually 1 to 6 words. They take all of it or none, so a few right words beat a long guess. In task B, one short message. Never the agent's voice ("Let me", "I'll"), never thanks or praise.
+Write it exactly as they would type it: their casing, punctuation, spelling and typos, language and tone (the examples show them). In task A, write the rest of the whole message, not only the next word or phrase: carry on to where they would send it, on one line. In task B, one short message. Never the agent's voice ("Let me", "I'll"), never thanks or praise.
 
 <message>can you <|cursor|></message>
 The next word starts with "chec". → check the deploy
-<message>ok ship it to <|cursor|></message> → staging
+<message>ok ship it to <|cursor|></message> → staging and see what breaks
 
 Reply with the text alone: no quotes, no explanation. Always give your best guess; reply NONE only when their draft already reads as finished.`
 // Task B's ask, after the same cached blocks as task A's.
@@ -113,7 +115,7 @@ const FAILS_TO_PAUSE = 3
 const PAUSE_MS = 60_000
 const MAX_PASTE = 200
 const MAX_SUGGESTION = 160
-const MAX_TOKENS = 32
+const MAX_TOKENS = 48
 const TIMEOUT_MS = 5000
 // The empty-box call runs while the person reads the reply: no rush. At 5 s
 // a slow moment cut it live (2026-12-11), and the guess was lost.
@@ -337,9 +339,7 @@ export function fromHistory(prompts: readonly string[], draft: string): string |
   if (draft.trim().length < HISTORY_MIN) return undefined
   const lower = draft.toLowerCase()
   const hit = prompts.find(text => text.length > draft.length && text.toLowerCase().startsWith(lower))
-  // Cut at the phrase end like the model's: right whole 3 times in 17 on
-  // real drafts, against 1 for the whole past prompt.
-  return hit === undefined ? undefined : cutLong(cutPhrase(hit.slice(draft.length), true).text)
+  return hit === undefined ? undefined : cutLong(hit.slice(draft.length))
 }
 
 function cutLong(text: string): string {
@@ -351,40 +351,26 @@ function cutLong(text: string): string {
 
 // The model talking about the task instead of doing it ("I cannot complete
 // this message..."): seen live on a messy draft, never a continuation.
-const COMMENTARY = /^(i (cannot|can't|can not|am unable|'m unable|don't|do not|am not sure|'m not sure)|sorry\b|as an ai\b)|\b(complete|predict|continue) (this|the) (message|text)\b|\b(this|the) (message|text|draft) (appears|seems|is) (to be )?(incomplete|unclear|fragment)|\b(the user'?s?|their) (style|voice|examples?|draft)\b|\bfrom the examples\b|^(looking at|based on) (the|their|this)\b/i
+const COMMENTARY = /^(i (cannot|can't|can not|am unable|'m unable|don't|do not|am not sure|'m not sure)|sorry\b|as an ai\b)|\b(complete|predict|continue) (this|the) (message|text)\b|\b(this|the) (message|text|draft) (appears|seems|is) (to be )?(incomplete|unclear|fragment)|\b(the user'?s?|their) (style|voice|examples?|draft)\b|\bfrom the examples\b|\b(respond to|analy[sz]e) (their|the|this) (message|text|draft)\b|\bcannot determine\b|^(looking at|based on) (the|their|this)\b/i
 export const isCommentary = (text: string) => COMMENTARY.test(text.trim())
 
-// Where the phrase being typed ends: punctuation before a space or the end
-// (not the dot in a path), or a joining word that starts a new thought. On
-// real drafts a suggestion cut there was right whole 43 times in 240, against
-// 34 uncut: they take all of it or none.
-const PHRASE_END = /[?!.,;:]+(?=\s|$)|\s(?:and|but|so|or|also|like)\s/i
-// `isExact` (a past prompt, word for word): punctuation that ends it stays.
-export function cutPhrase(rest: string, isExact = false): { text: string; isCut: boolean } {
-  const end = PHRASE_END.exec(rest)
-  const at = end?.index ?? -1
-  if (at <= 0 || rest.slice(0, at).trim() === '') return { text: rest, isCut: false }
-  if (isExact && at + (end?.[0].length ?? 0) === rest.length) return { text: rest, isCut: false }
-  return { text: rest.slice(0, at), isCut: true }
-}
+// What came in of a reply, and what was typed meanwhile, went different ways.
+export const isOff = (heard: string, typed: string) => !heard.startsWith(typed) && !typed.startsWith(heard)
 
-// A reply still streaming in: what can be drawn now, and whether it is
-// final (its phrase ended or its line did, so the rest need not be read).
-// Drawn from two whole words; a word still arriving is never drawn.
+// Fewer words than this are not drawn while a reply streams in: the rest is
+// about to follow.
+const MIN_EARLY_WORDS = 4
+// A reply still streaming in: its whole words so far, final once its line ended.
 export function parsePartial(raw: string, draft: string): { rest: string; isFinal: boolean } | undefined {
-  const isLineDone = /\S[^\n]*\n/.test(raw)
-  const text = isLineDone ? raw : raw.replace(/\S+$/, '')
-  const rest = parseWhole(text, draft)
+  const isFinal = /\S[^\n]*\n/.test(raw)
+  const rest = parseWhole(isFinal ? raw : raw.replace(/\S+$/, ''), draft)
   if (rest === undefined) return undefined
-  const { text: phrase, isCut } = cutPhrase(rest)
-  if (isCut || isLineDone) return { rest: cutLong(phrase), isFinal: true }
-  return phrase.trim().split(/\s+/).length >= 2 ? { rest: cutLong(phrase), isFinal: false } : undefined
+  return isFinal || rest.trim().split(/\s+/).length >= MIN_EARLY_WORDS ? { rest: cutLong(rest.trimEnd()), isFinal } : undefined
 }
 
-// The model's reply as the text to draw after the draft; undefined for none.
 export function parse(raw: string, draft: string): string | undefined {
   const rest = parseWhole(raw, draft)
-  return rest === undefined ? undefined : cutLong(cutPhrase(rest).text)
+  return rest === undefined ? undefined : cutLong(rest)
 }
 
 function parseWhole(raw: string, draft: string): string | undefined {
@@ -419,6 +405,9 @@ type State = {
   model: string
   fallback: string
   shown?: Ghost
+  // The longest reply so far for what is on screen: more may land after a key
+  // drew its start, and the next key then draws all of it.
+  full?: { draft: string; rest: string }
   // The empty box's suggestion: the last one shown, until a turn starts. The
   // box shows it again whenever it is emptied, after a fill as well.
   proposed?: string
@@ -669,6 +658,7 @@ async function land($: EngineInterface, s: State, draft: string, rest: string, b
   }
   const left = rest.slice((typed ?? '').length)
   const shown = s.shown
+  if (shown === undefined || shown.draft !== box.text || left.startsWith(shown.rest)) s.full = { draft, rest }
   // Another reply already drew one for this text: keep it, no flicker. A
   // guess from history, or a reply still streaming in, gives way.
   const isOurs = by !== undefined ? shown?.by === by : shown?.by !== undefined
@@ -754,6 +744,13 @@ async function ask($: EngineInterface, s: State, draft: string, controller: Abor
     const startedAt = await $.clock.now()
     let drawn = ''
     const reply = await complete($, s, messagePart(draft), controller.signal, SYSTEM, MAX_TOKENS, shared, async text => {
+      // Their letters since rule it out already: stop, and ask for the box as
+      // it stands now instead of hearing the rest.
+      const heard = parseWhole(text.replace(/\S+$/, ''), draft)
+      if (heard !== undefined) {
+        const now = (await $.prompt.read()).text
+        if (isOff(heard, now.startsWith(draft) ? now.slice(draft.length) : '')) return true
+      }
       const part = parsePartial(text, draft)
       if (part === undefined || part.isFinal) return part !== undefined
       if (part.rest !== drawn) {
@@ -1107,7 +1104,7 @@ export const register: Register = (on, options) => {
     s.inflight = []
     s.turns.pending?.cancel()
     s.turns = { seq: s.turns.seq + 1, hasEngineProposed: false }
-    s.context = s.shown = s.proposed = s.improved = undefined
+    s.context = s.shown = s.full = s.proposed = s.improved = undefined
     s.pending = []
     return result
   })
@@ -1180,7 +1177,9 @@ export const register: Register = (on, options) => {
         const typed = box.text.slice(was.draft.length)
         if (was.rest.startsWith(typed) && was.rest.length > typed.length) {
           s.stats.charsTypedThrough += typed.length
-          return paint(s, box, was.rest.slice(typed.length), was)
+          const left = was.rest.slice(typed.length)
+          const more = s.full !== undefined && box.text.startsWith(s.full.draft) ? s.full.draft + s.full.rest : ''
+          return paint(s, box, more.startsWith(box.text + left) ? more.slice(box.text.length) : left, was)
         }
       }
       if (!was.rest.startsWith(box.text.slice(was.draft.length))) {

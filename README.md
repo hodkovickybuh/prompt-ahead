@@ -35,21 +35,26 @@ Start a new session and run `/ahead`. If the command is unknown, the mod did not
 
 ## Speed and cost
 
-Measured in a live session (Claude Code 2.1.341, Haiku 4.5): a suggestion shows 0.15 to 0.6 s after a space (median answer 0.6 s), and at once when it comes from your history. The next-prompt suggestion after a reply takes about 0.7 s, ⌃G 1 to 3 s with Sonnet, less with Haiku.
+Measured in a live session (Claude Code 2.1.341, Haiku 4.5): a suggestion shows 0.5 to 1.3 s after a word, often while you type on (median answer 0.7 s), and at once when it comes from your history. The next-prompt suggestion after a reply takes about 0.7 s, ⌃G 1 to 3 s with Sonnet, less with Haiku.
 
-Calls go only where a reply can be used: right after a space (the reply covers the whole next word), or once you pause for 120 ms mid-word, never while a call on its way can still answer the word you are typing. Replies stream in and are drawn as whole words arrive; once the phrase is complete the rest of the reply is not read or paid for.
+Calls go only where a reply can be used: right after a space (the reply covers the whole next word), or once you pause for 120 ms mid-word, never while a call on its way can still answer the word you are typing. Replies stream in and are drawn as whole words arrive, and a reply your next letters rule out is dropped at its first wrong word.
 
 Both kinds of suggestion share one system prompt and one prompt cache (your past prompts, then the conversation). The call after each reply writes the conversation into the cache; every call while you type then pays in full for only its draft, about 15 to 40 tokens. Typing steadily costs roughly one call per word. On a subscription this counts toward your usage limits; with an API key it is billed. Turn "Suggest while typing" off in `/config` to stop it.
 
 ## How the suggestions are tuned
 
-The prompt was tuned on 240 drafts cut from real Claude Code sessions, scored by whether the suggestion was exactly what was typed next (the only kind worth a Tab): On the strictest version of that test it finishes about 1 draft in 12 exactly; more often the start is right, or you keep typing along it.
+A suggestion is the rest of your message, about 13 words, not only the next phrase. Type along to keep it, or take all of it with Tab and edit the end.
 
-Bigger models did not guess better: on the same 240 drafts Haiku 4.5 had 24 exactly right, Sonnet 5.5 22 and Haiku 5.5 19, and Haiku 4.5 answered about twice as fast.
+Compared on 120 drafts cut from real Claude Code messages:
 
-Version 0.6 tried a local memory that showed only the endings it was sure of. It scored better on paper and was worse to use: too few suggestions, mostly one word long. 0.7 is the 0.5 engine again, with 0.6's fixes to everything around it.
+| | words per suggestion | only one word | first word right |
+|---|---|---|---|
+| 0.5 to 0.7 (stops at the end of the phrase) | 3.6 | 16 | 42 |
+| **0.8 (rest of the message)** | 13.5 | 3 | 41 |
 
-What made the difference: the model is told how people write to a coding agent (they answer the agent's last question, name the files, branches and PRs the conversation already named, and ask to check, run, commit, push, open a PR, merge or deploy), and every suggestion, from the model or from your history, stops at the end of the phrase being typed. You take all of it or none, so a few right words beat a long guess.
+So the longer ones cost nothing in the words you type next, and one Tab can save a whole sentence. The far end of a long one is often not what you had in mind: about 1 in 20 is right to the last word.
+
+Bigger models did not guess better: on 240 drafts Haiku 4.5 had 24 exactly right, Sonnet 5.5 22 and Haiku 5.5 19, and Haiku 4.5 answered about twice as fast. Version 0.6 tried a local memory that showed only short endings it was sure of: better on paper, worse to use.
 
 ### The empty box after a reply
 
@@ -61,7 +66,7 @@ Everything goes to Anthropic through Claude Code's own client and login, as your
 
 ## Requirements
 
-- A Claude Code build with mods (hooks modules, an early access API that can change between releases). Checked with `claude plugin validate` and `claude plugin test` (62 tests) on 2.1.341.
+- A Claude Code build with mods (hooks modules, an early access API that can change between releases). Checked with `claude plugin validate` and `claude plugin test` (63 tests) on 2.1.341.
 
 ## Settings
 

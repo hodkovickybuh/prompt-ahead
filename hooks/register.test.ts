@@ -1,7 +1,7 @@
 import type { FsEntry, On, PromptEditInput, PromptEditResult, SessionMessage } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { hasSecret, hideSecrets, plainDashes, keepsAttachments, clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, cutPhrase, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
+import { hasSecret, hideSecrets, plainDashes, keepsAttachments, clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, isOff, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
 
 const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
@@ -427,7 +427,7 @@ test('parse answers from the start of the word being typed, never glues words', 
   expect(parse('check the design', 'can you chec')).toBe('k the design')
   expect(parse('check the design', 'can you check')).toBe(' the design')
   expect(parse('the design', 'can you check ')).toBe('the design')
-  expect(parse('kimi or claude', 'is it ki')).toBe('mi')
+  expect(parse('kimi or claude', 'is it ki')).toBe('mi or claude')
   expect(parse('Kimi', 'is it ki')).toBe('mi')
   // A reply for another word is dropped, never glued on.
   expect(parse('mi or claude', 'is it ki')).toBe(undefined)
@@ -595,34 +595,28 @@ test('parse drops the model talking about the task', () => {
   expect(parse('cannot wait to ship it', 'i ')).toBe('cannot wait to ship it')
 })
 
-test('cutPhrase stops at the end of the phrase, not at a dot in a path', () => {
-  expect(cutPhrase('wanted right??? can you check')).toEqual({ text: 'wanted right', isCut: true })
-  expect(cutPhrase('open pr and merge it')).toEqual({ text: 'open pr', isCut: true })
-  expect(cutPhrase('fix hooks/register.ts now')).toEqual({ text: 'fix hooks/register.ts now', isCut: false })
-  expect(cutPhrase('see example.com, then ship')).toEqual({ text: 'see example.com', isCut: true })
-  expect(cutPhrase('?? can you')).toEqual({ text: '?? can you', isCut: false })
-  expect(parse('check the deploy, then push', 'can you ')).toBe('check the deploy')
-})
-
-test('parsePartial draws whole words only, and knows when the phrase is done', () => {
-  expect(parsePartial('check', 'can you ')).toBe(undefined)
-  expect(parsePartial('check the dep', 'can you ')).toEqual({ rest: 'check the', isFinal: false })
-  expect(parsePartial('check the deploy, then', 'can you ')).toEqual({ rest: 'check the deploy', isFinal: true })
+test('parsePartial draws whole words only, from a few on, and is final at the line end', () => {
+  expect(parsePartial('check the dep', 'can you ')).toBe(undefined)
+  expect(parsePartial('check the deploy, then me', 'can you ')).toEqual({ rest: 'check the deploy, then', isFinal: false })
   expect(parsePartial('check it\nmore', 'can you ')).toEqual({ rest: 'check it', isFinal: true })
   expect(parsePartial('NONE', 'can you ')).toBe(undefined)
-  expect(parsePartial('I cannot complete ', 'so ')).toBe(undefined)
+  expect(parsePartial('I cannot complete this one ', 'so ')).toBe(undefined)
   expect(parsePartial('deploy now', 'can you chec')).toBe(undefined)
+})
+
+test('a suggestion is the rest of the message, past commas and joining words', async ($, on) => {
+  const whole = 'check the deploy, and if it works then merge it and tell me'
+  expect(parse(whole, 'can you ')).toBe(whole)
+  const w = await begin($, on, { replies: [whole] })
+  await w.key(type('can you', ' '))
+  await tab($)
+  expect(w.box()).toBe(`can you ${whole}`)
 })
 
 test('parse drops the model describing its own task', () => {
   expect(parse("I need to follow the user's style from the examples. Looking at", 'ask me if i')).toBe(undefined)
   expect(parse('Looking at the examples, they would', 'so ')).toBe(undefined)
   expect(parse('need to check the user table', 'i ')).toBe('need to check the user table')
-})
-
-test('a history fill stops at the end of the phrase', () => {
-  expect(fromHistory(['why is the design ugly??? it is the worst'], 'why is the ')).toBe('design ugly')
-  expect(fromHistory(['is it live??'], 'is it ')).toBe('live??')
 })
 
 test('⌃G never puts an answer to the draft in the box', async ($, on) => {
@@ -721,4 +715,17 @@ test('keys in the conversation are hidden before it is sent', () => {
   const context = readContext([row('user', `my token is ${key}`), row('assistant', `Saved ${key}. Next?`)])
   expect(context.earlier).toEqual(['my token is [hidden]'])
   expect(context.reply).toBe('Saved [hidden]. Next?')
+})
+
+test('isOff: a reply is dropped once the typed letters rule it out, not before', () => {
+  expect(isOff('everything is', 'th')).toBe(true)
+  expect(isOff('the', 'th')).toBe(false)
+  expect(isOff('the', 'the pr')).toBe(false)
+  expect(isOff('the pr is', '')).toBe(false)
+})
+
+test('parse drops the model talking about a draft it cannot read', () => {
+  expect(parse('I need to respond to their message that starts with "zxqv"', 'zxqv plonk ')).toBe(undefined)
+  expect(parse('I need to analyze this message. The user has typed', 'so ')).toBe(undefined)
+  expect(parse('need to respond to the customer', 'i ')).toBe('need to respond to the customer')
 })
