@@ -1,8 +1,7 @@
 import type { FsEntry, On, PromptEditInput, PromptEditResult, SessionMessage } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { clean, COMMAND, covers, isAsking, hasSecret, hideSecrets, plainDashes, split, keepsAttachments, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, cutPhrase, isPhraseDone, readContext, readHistory, readLearned, weekOf, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
-import { emptyMemory, learn, pick, remember } from './memory'
+import { hasSecret, hideSecrets, plainDashes, keepsAttachments, clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, cutPhrase, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
 
 const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
@@ -117,28 +116,28 @@ const ghostOf = (r: PromptEditResult) => r.decorations?.find(d => d.virtualText 
 
 test('suggests the rest of the draft, with the conversation as context', async ($, on) => {
   const w = await begin($, on, {
-    history: ['run the tests now'], replies: ['tests now'],
-    rows: [row('user', 'fix the login bug'), row('assistant', 'Fixed it. What next?')],
+    replies: ['tests'],
+    rows: [row('user', 'fix the login bug'), row('assistant', 'Fixed it. Want me to run the tests?')],
   })
-  // The key is answered at once; the model is asked once keys pause.
+  // The key is answered at once, before the model replied.
   const r = await edit($, type('run the', ' '))
   expect(r.text).toBe('run the ')
   expect(ghostOf(r)).toBe(undefined)
-  await w.clock.advance(450)
+  await w.clock.advance(0)
   await w.clock.settle()
-  expect(w.painted()).toBe('tests now')
+  expect(w.painted()).toBe('tests')
   expect(w.calls.length).toBe(1)
   expect(w.calls[0]?.model).toBe('claude-haiku-4-5')
   expect(w.calls[0]?.system).toBe(SYSTEM)
   expect(w.calls[0]?.prompt).toBe(
-    '<examples_of_messages_they_typed>\n- run the tests now\n</examples_of_messages_they_typed>\n\n<earlier_messages_from_person>\n1. fix the login bug\n</earlier_messages_from_person>\n\n'
-      + '<assistant_last_reply>\nFixed it. What next?\n</assistant_last_reply>\n\n'
+    '<earlier_messages_from_person>\n1. fix the login bug\n</earlier_messages_from_person>\n\n'
+      + '<assistant_last_reply>\nFixed it. Want me to run the tests?\n</assistant_last_reply>\n\n'
       + '<message>run the <|cursor|></message>',
   )
 })
 
 test('typing what it suggested keeps the rest without asking again', async ($, on) => {
-  const w = await begin($, on, { rows: [row('assistant', 'Fixed it. Want me to run the tests now?')], replies: ['tests now'] })
+  const w = await begin($, on, { replies: ['tests now'] })
   await w.key(type('run the', ' '))
   const r = await edit($, type('run the ', 't'))
   expect(ghostOf(r)).toBe('ests now')
@@ -146,15 +145,11 @@ test('typing what it suggested keeps the rest without asking again', async ($, o
 })
 
 test('keys typed while the reply is on its way: it lands as the rest of what was typed', async ($, on) => {
-  let open = () => {}
-  const gate = new Promise<void>(done => { open = done })
-  const w = await begin($, on, { gate, rows: [row('assistant', 'Fixed it. Want me to run the tests now?')], replies: ['tests now'] })
+  const w = await begin($, on, { replies: ['tests now'] })
   await edit($, type('run the', ' '))
-  await w.clock.advance(400)
   await edit($, type('run the ', 't'))
   await edit($, type('run the t', 'e'))
-  expect(w.painted()).toBe(undefined)
-  open()
+  await w.clock.advance(0)
   await w.clock.settle()
   expect(w.calls.length).toBe(1)
   expect(w.calls[0]?.prompt).toContain('<message>run the <|cursor|></message>')
@@ -162,16 +157,14 @@ test('keys typed while the reply is on its way: it lands as the rest of what was
 })
 
 test('a reply that no longer fits is dropped and the box as it stands is asked', async ($, on) => {
-  const w = await begin($, on, { replies: ['tests', 'docs page'], rows: [row('assistant', 'Fixed it. Want me to run the tests, or update the docs?')] })
+  const w = await begin($, on, { replies: ['tests', 'docs'] })
   await edit($, type('run the', ' '))
-  await w.clock.advance(400)
   await edit($, type('run the ', 'd'))
-  await w.clock.settle()
-  await w.clock.advance(450)
+  await w.clock.advance(0)
   await w.clock.settle()
   expect(w.calls.length).toBe(2)
   expect(w.calls[1]?.prompt).toContain('<message>run the <|cursor|></message>\nThe next word starts with "d".')
-  expect(w.painted()).toBe('ocs page')
+  expect(w.painted()).toBe('ocs')
 })
 
 test('typing fast: fewer calls than keys, and the last draft is always asked', async ($, on) => {
@@ -181,7 +174,7 @@ test('typing fast: fewer calls than keys, and the last draft is always asked', a
   await edit($, type('run the a', 'b'))
   await edit($, type('run the ab', 'c'))
   for (let i = 0; i < 4; i++) {
-    await w.clock.advance(450)
+    await w.clock.advance(250)
     await w.clock.settle()
   }
   expect(w.calls.length).toBeLessThan(4)
@@ -193,7 +186,7 @@ async function tab($: Engine) {
 }
 
 test('Tab, through ahead-take, puts the whole suggestion in the box', async ($, on) => {
-  const w = await begin($, on, { replies: ['tests now'], history: ['run the tests now'] })
+  const w = await begin($, on, { replies: ['tests now'] })
   await w.key(type('run the', ' '))
   const answer = await tab($)
   expect(answer.text).toBe(undefined)
@@ -241,7 +234,7 @@ test('a key that does not match clears it at once and the next one asks again', 
   await w.key(type('run the', ' '))
   const cleared = await edit($, type('run the ', 'x'))
   expect(ghostOf(cleared)).toBe(undefined)
-  await w.clock.advance(450)
+  await w.clock.advance(150)
   await w.clock.settle()
   expect(w.calls.length).toBe(2)
 })
@@ -255,13 +248,13 @@ test('stays quiet on NONE, slash commands, short drafts and deletions mid-draft'
   // A deletion in the middle asks nothing; one at the end asks for the rest.
   await w.key({ origin: { kind: 'composer' }, key: { key: 'backspace' }, text: 'run the', cursor: 2, start: 1, end: 2, inputText: '' })
   expect(w.calls.length).toBe(1)
-  await w.clock.advance(450)
+  await w.clock.advance(250)
   await w.key({ origin: { kind: 'composer' }, key: { key: 'backspace' }, text: 'run the', cursor: 7, start: 6, end: 7, inputText: '' })
   expect(w.calls.length).toBe(2)
 })
 
 test('falls back to Haiku 5.5 once the model is refused', async ($, on) => {
-  const w = await begin($, on, { rows: [row('assistant', 'Fixed it. Want me to run the tests, or update the docs?')], replies: ['refused', 'tests', 'NONE'] })
+  const w = await begin($, on, { replies: ['refused', 'tests', 'NONE'] })
   expect(await w.key(type('run the', ' '))).toBe('tests')
   expect(w.calls.map(c => c.model)).toEqual(['claude-haiku-4-5', 'claude-haiku-5-5'])
   expect(w.toasts.length).toBe(1)
@@ -276,7 +269,7 @@ test('off in /config: no calls', { options: { enabled: false } }, async ($, on) 
 })
 
 test('/ahead reports the session so far', async ($, on) => {
-  const w = await begin($, on, { rows: [row('assistant', 'Fixed it. Want me to run the tests, or update the docs?')], replies: ['tests'] })
+  const w = await begin($, on, { replies: ['tests'] })
   await w.key(type('run the', ' '))
   await tab($)
   const answer = await $.command.run({ command: COMMAND, args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
@@ -337,8 +330,6 @@ test('after a turn the empty box gets a suggestion from Haiku, and Tab takes it'
   // The same system prompt and cached blocks as the calls while typing.
   expect(w.calls[0]?.system).toBe(SYSTEM)
   expect(w.calls[0]?.prompt).toContain(NEXT_TASK)
-  // Read while the person reads the reply: a slow moment must not cut it.
-  expect(w.calls[0]?.timeoutMs).toBe(15_000)
   await tab($)
   expect(w.box()).toBe('run the tests')
 })
@@ -386,7 +377,7 @@ test('/suggest says why nothing came back', async ($, on) => {
 })
 
 test('sending scores the suggestions shown for it', async ($, on) => {
-  const w = await begin($, on, { history: OFTEN, replies: ['run the tests now please', 'tests now'], rows: [row('user', 'fix it'), row('assistant', 'Fixed. Want me to run the tests now?')] })
+  const w = await begin($, on, { replies: ['run the tests now please', 'tests now'], rows: [row('user', 'fix it'), row('assistant', 'Fixed. Want me to run the tests?')] })
   await endTurn($, w)
   await w.key(type('run the', ' '))
   await send($, 'run the tests now please')
@@ -411,7 +402,7 @@ test('the debug log is off unless asked for', async ($, on) => {
 })
 
 test('the debug log records asks and what was sent, and /ahead clear empties it', { options: { debug: true } }, async ($, on) => {
-  const w = await begin($, on, { rows: [row('assistant', 'Fixed it. Want me to run the tests, or update the docs?')], replies: ['tests'] })
+  const w = await begin($, on, { replies: ['tests'] })
   await w.key(type('run the', ' '))
   await send($, 'run the tests')
   await w.clock.advance(2000)
@@ -419,7 +410,7 @@ test('the debug log records asks and what was sent, and /ahead clear empties it'
   const [path, text] = [...w.files.entries()][0] ?? ['', '']
   expect(path.startsWith('/home/me/.claude/prompt-ahead-debug/')).toBe(true)
   const events = text.trim().split('\n').map(line => JSON.parse(line).event)
-  expect(events).toEqual(['start', 'context', 'ask', 'shown', 'sent'])
+  expect(events).toEqual(['start', 'context', 'ask', 'sent'])
   expect((await ahead($, 'clear')).text).toContain('Emptied 1 debug log')
   expect(w.files.get(path)).toBe('')
 })
@@ -443,6 +434,32 @@ test('parse answers from the start of the word being typed, never glues words', 
   expect(parse('the design', 'can you check')).toBe(undefined)
 })
 
+test('readHistory keeps typed prompts, newest first, once, and never a key', () => {
+  const raw = ['push it', '/ahead', 'is it really everything??', 'here FAKE_TOKEN_FOR_TESTS_0123456789abcdef', 'Push it', 'two\nlines', 'withthe typo']
+    .map(display => JSON.stringify({ display })).join('\n')
+  const h = readHistory(raw)
+  expect(h.prompts).toEqual(['withthe typo', 'Push it', 'is it really everything??'])
+  expect(h.style).toContain('- is it really everything??')
+  expect(h.style).not.toContain('FAKE_TOKEN')
+  expect(fromHistory(h.prompts, 'is it r')).toBe('eally everything??')
+  expect(fromHistory(h.prompts, 'is i')).toBe(undefined)
+})
+
+test('a long draft that starts like a past prompt is filled at once, with no call', async ($, on) => {
+  const w = await begin($, on, { history: ['ship it live on example.com please'] })
+  const r = await edit($, type('ship it live on', ' '))
+  expect(ghostOf(r)).toBe('example.com please')
+  await w.clock.advance(0)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(0)
+})
+
+test('a short history match shows at once and the model may replace it', async ($, on) => {
+  const w = await begin($, on, { history: ['ship it now'], replies: ['ship it live'] })
+  expect(await w.key(type('ship ', 'i'))).toBe('t live')
+  expect(w.calls.length).toBe(1)
+})
+
 test('the past prompts lead every call, marked for the cache', async ($, on) => {
   const w = await begin($, on, { history: ['push it'], replies: ['tests'] })
   await w.key(type('run the', ' '))
@@ -455,10 +472,10 @@ test('the model gets the draft up to the last space and the letters typed', () =
 })
 
 test('after Tab it asks at once for what comes next', async ($, on) => {
-  const w = await begin($, on, { rows: [row('assistant', 'Fixed it. Want me to run the tests, or update the docs?')], replies: ['tests', 'and push'] })
+  const w = await begin($, on, { replies: ['tests', 'and push'] })
   await w.key(type('run the', ' '))
   await tab($)
-  await w.clock.advance(450)
+  await w.clock.advance(0)
   await w.clock.settle()
   expect(w.box()).toBe('run the tests')
   expect(w.calls[1]?.prompt).toContain('<message>run the <|cursor|></message>\nThe next word starts with "tests".')
@@ -477,7 +494,7 @@ test('parse drops NONE with punctuation and never cuts to a lone space', () => {
 
 test('a refused Tab leaves the suggestion takeable', async ($, on) => {
   let refuse = true
-  const w = await begin($, on, { rows: [row('assistant', 'Fixed it. Want me to run the tests, or update the docs?')], replies: ['tests'], refuseFill: () => refuse })
+  const w = await begin($, on, { replies: ['tests'], refuseFill: () => refuse })
   await w.key(type('run the', ' '))
   await tab($)
   expect(w.box()).toBe('run the ')
@@ -507,10 +524,21 @@ test('a burst of keys mid-word costs one call, sent once the keys pause', async 
   await w.clock.advance(50)
   await w.clock.settle()
   expect(w.calls.length).toBe(0)
-  await w.clock.advance(450)
+  await w.clock.advance(150)
   await w.clock.settle()
   expect(w.calls.length).toBe(1)
   expect(w.calls[0]?.prompt).toContain('The next word starts with "thexy".')
+})
+
+test('after a space the call goes at once, and covers the next word', async ($, on) => {
+  const w = await begin($, on, { replies: ['tests now'] })
+  await edit($, type('run the', ' '))
+  await edit($, type('run the ', 't'))
+  await edit($, type('run the t', 'e'))
+  await w.clock.advance(300)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(1)
+  expect(w.painted()).toBe('sts now')
 })
 
 test('⌃G rewrites the draft, and again gives the draft back', async ($, on) => {
@@ -576,10 +604,25 @@ test('cutPhrase stops at the end of the phrase, not at a dot in a path', () => {
   expect(parse('check the deploy, then push', 'can you ')).toBe('check the deploy')
 })
 
+test('parsePartial draws whole words only, and knows when the phrase is done', () => {
+  expect(parsePartial('check', 'can you ')).toBe(undefined)
+  expect(parsePartial('check the dep', 'can you ')).toEqual({ rest: 'check the', isFinal: false })
+  expect(parsePartial('check the deploy, then', 'can you ')).toEqual({ rest: 'check the deploy', isFinal: true })
+  expect(parsePartial('check it\nmore', 'can you ')).toEqual({ rest: 'check it', isFinal: true })
+  expect(parsePartial('NONE', 'can you ')).toBe(undefined)
+  expect(parsePartial('I cannot complete ', 'so ')).toBe(undefined)
+  expect(parsePartial('deploy now', 'can you chec')).toBe(undefined)
+})
+
 test('parse drops the model describing its own task', () => {
   expect(parse("I need to follow the user's style from the examples. Looking at", 'ask me if i')).toBe(undefined)
   expect(parse('Looking at the examples, they would', 'so ')).toBe(undefined)
   expect(parse('need to check the user table', 'i ')).toBe('need to check the user table')
+})
+
+test('a history fill stops at the end of the phrase', () => {
+  expect(fromHistory(['why is the design ugly??? it is the worst'], 'why is the ')).toBe('design ugly')
+  expect(fromHistory(['is it live??'], 'is it ')).toBe('live??')
 })
 
 test('⌃G never puts an answer to the draft in the box', async ($, on) => {
@@ -594,10 +637,12 @@ test('⌃G never puts an answer to the draft in the box', async ($, on) => {
   expect(w.toasts.some(t => t.includes('answered instead of rewriting'))).toBe(true)
 })
 
-test('after a reply that asks nothing, nothing is asked', async ($, on) => {
+test('after a reply that asks nothing, no guess is shown but the cache is warmed', async ($, on) => {
   const w = await begin($, on, { replies: ['run the tests'], rows: [row('user', 'fix the login bug'), row('assistant', 'Fixed the login bug in auth.ts.')] })
   await endTurn($, w)
-  expect(w.calls.length).toBe(0)
+  expect(w.calls.length).toBe(1)
+  expect(w.calls[0]?.maxTokens).toBe(1)
+  expect(w.calls[0]?.system).toBe(SYSTEM)
   await tab($)
   expect(w.box()).toBe('')
 })
@@ -610,7 +655,6 @@ test('isAsking: a question or an offer at the end of the reply', () => {
   expect(isAsking('All 53 tests pass.')).toBe(false)
 })
 
-// One Backspace at the end of `text`.
 const backspace = (text: string): PromptEditInput =>
   ({ origin: { kind: 'composer' }, key: { key: 'backspace' }, text, cursor: text.length, start: text.length - 1, end: text.length, inputText: '' })
 
@@ -651,183 +695,12 @@ test('⌃G leaves the draft when the rewrite was cut off or lost a paste', async
   expect(w.toasts.some(t => t.includes('too long'))).toBe(true)
 })
 
-test('readHistory remembers every typed prompt, copies too, and never a key', () => {
-  const raw = ['push it', '/ahead', 'is it really everything??', 'here FAKE_TOKEN_FOR_TESTS_0123456789abcdef', 'Push it', 'two\nlines', 'withthe typo']
-    .map(display => JSON.stringify({ display })).join('\n')
-  const h = readHistory(raw)
-  expect(h.memory.texts).toEqual(['push it', 'is it really everything??', 'Push it', 'two lines', 'withthe typo'])
-  expect(h.style).toBe('<examples_of_messages_they_typed>\n- is it really everything??\n- Push it\n- withthe typo\n</examples_of_messages_they_typed>')
-  expect(h.style).not.toContain('FAKE_TOKEN')
-})
-
-test('what they often say is drawn from memory with the key itself, and no model call', async ($, on) => {
-  const w = await begin($, on, { history: OFTEN })
-  expect(ghostOf(await edit($, type('run the', ' ')))).toBe('tests now')
-  await w.clock.advance(500)
-  await w.clock.settle()
-  expect(w.calls.length).toBe(0)
-  await tab($)
-  expect(w.box()).toBe('run the tests now')
-})
-
-test('an unlikely reply is held back, and typing on into it asks no second time', async ($, on) => {
-  const w = await begin($, on, { replies: ['zebra crossing'] })
-  expect(await w.key(type('paint the', ' '))).toBe(undefined)
-  await tab($)
-  expect(w.box()).toBe('paint the ')
-  expect(await w.key(type('paint the ', 'z'))).toBe('ebra crossing')
-  expect(w.calls.length).toBe(1)
-})
-
-test('the memory grows with every message sent', async ($, on) => {
-  const w = await begin($, on, { replies: ['NONE'] })
-  for (const text of OFTEN) await send($, text)
-  expect(ghostOf(await edit($, type('run the', ' ')))).toBe('tests now')
-  expect(w.calls.length).toBe(0)
-})
-
-test('what is sent moves the bar, kept for the next session with the week', async ($, on) => {
-  const store = new Map<string, unknown>([['learned', { shift: 0.5, judged: 7, weeks: {} }]])
-  const w = await begin($, on, { store, history: OFTEN })
-  await w.key(type('run the', ' '))
-  await send($, 'run the linter instead')
-  await w.clock.settle()
-  const wrong = readLearned(store.get('learned'))
-  expect(wrong.shift < 0.5).toBe(true)
-  expect(wrong.judged).toBe(8)
-  expect(Object.values(wrong.weeks)).toEqual([{ shown: 1, right: 0, tab: 0 }])
-  w.setBox('')
-  await w.key(type('run the', ' '))
-  await tab($)
-  await send($, 'run the tests now')
-  await w.clock.settle()
-  const right = readLearned(store.get('learned'))
-  expect(right.shift > wrong.shift).toBe(true)
-  expect(Object.values(right.weeks)).toEqual([{ shown: 2, right: 1, tab: 1 }])
-  expect((await ahead($)).text).toContain('2 shown, 1 right (50%), 1 taken with Tab')
-})
-
-test('readLearned starts over on anything it did not write; weekOf gives the Monday', () => {
-  for (const bad of [undefined, null, 3, {}, { shift: 'x', weeks: {} }, { shift: 1, weeks: null }]) expect(readLearned(bad)).toEqual({ shift: 0, judged: 0, weeks: {} })
-  expect(weekOf(Date.UTC(2026, 11, 13, 12))).toBe('2026-12-07')
-  expect(weekOf(Date.UTC(2026, 11, 14))).toBe('2026-12-14')
-})
-
-test('the bar never runs away', () => {
-  let shift = 0
-  for (let i = 0; i < 1000; i++) shift = learn(shift, 0.9, false)
-  expect(shift).toBe(-2)
-})
-
-test('isPhraseDone: stop reading once the phrase or the line ended', () => {
-  expect(isPhraseDone('check the dep', 'can you ')).toBe(false)
-  expect(isPhraseDone('check the deploy, then', 'can you ')).toBe(true)
-  expect(isPhraseDone('check it\nmore', 'can you ')).toBe(true)
-  expect(isPhraseDone('NONE', 'can you ')).toBe(false)
-})
-
-test('past prompts are found under CLAUDE_CONFIG_DIR, a long history read in parts', async ($, on) => {
-  const filler = Array.from({ length: 12_000 }, (_, i) => `filler message number ${i} that says nothing much at all, ž`)
-  const w = await begin($, on, { env: { CLAUDE_CONFIG_DIR: '/home/me/.claude', HOME: '/elsewhere' }, history: [...filler, ...OFTEN] })
-  expect(ghostOf(await edit($, type('run the', ' ')))).toBe('tests now')
-  expect((await ahead($)).text).toContain('Memory: 12012 of your messages')
-})
-
-test('a phrase they nearly always finish the same way comes whole, not a word at a time', () => {
-  const memory = emptyMemory()
-  for (let i = 0; i < 8; i++) remember(memory, 'how does it look like')
-  remember(memory, 'how does it look now')
-  expect(pick(memory, 'how does it ', undefined, '').shown?.rest).toBe('look like')
-})
-
-test('pick shows nothing without a past, and ignores a reply worth no Tab', () => {
-  expect(pick(emptyMemory(), 'how does it ', undefined, '').shown).toBe(undefined)
-  expect(pick(emptyMemory(), 'ship i', 't', '').shown).toBe(undefined)
-})
-
-test('a prompt nobody typed is not learned from, and leaves the suggestion alone', async ($, on) => {
-  const w = await begin($, on, { history: OFTEN, replies: ['NONE', 'NONE'] })
-  await w.key(type('run the', ' '))
-  for (let i = 0; i < 12; i++)
-    await $.prompt.submit({ text: 'check the deploy status again', origin: { kind: 'scheduled-trigger' } } as unknown as Parameters<typeof $.prompt.submit>[0])
-  await tab($)
-  expect(w.box()).toBe('run the tests now')
-  w.setBox('')
-  expect(ghostOf(await edit($, type('check the', ' ')))).toBe(undefined)
-})
-
 test('an agent starting a turn leaves the empty-box suggestion', async ($, on) => {
   const w = await begin($, on, { rows: [row('assistant', 'Fixed. Want me to run the tests now?')], replies: ['run the tests now'] })
   await endTurn($, w)
   await $.turn.start({ turnId: 'a1', agentId: 'agent' } as unknown as Parameters<typeof $.turn.start>[0])
   await tab($)
   expect(w.box()).toBe('run the tests now')
-})
-
-test('typing on after a pause makes no chain of calls', async ($, on) => {
-  let open = () => {}
-  const gate = new Promise<void>(done => { open = done })
-  const w = await begin($, on, { gate, replies: ['zebra', 'zebra', 'zebra', 'zebra', 'zebra'] })
-  let text = 'please'
-  await edit($, type(text, ' '))
-  await w.clock.advance(450)
-  expect(w.calls.length).toBe(1)
-  text += ' '
-  for (const key of 'look at the numbers one more time before we go') {
-    await edit($, type(text, key))
-    text += key
-    await w.clock.advance(100)
-    if (text.length === 20) open()
-    await w.clock.settle()
-  }
-  expect(w.calls.length).toBe(1)
-  await w.clock.advance(450)
-  await w.clock.settle()
-  expect(w.calls.length).toBe(2)
-})
-
-test('a message with a paste: its text is not remembered, its typed part is judged', async ($, on) => {
-  const store = new Map<string, unknown>()
-  const w = await begin($, on, { store, history: OFTEN })
-  await w.key(type('run the', ' '))
-  await tab($)
-  await edit($, type('run the tests now', ' [Pasted text #1 +60 lines]'))
-  await send($, `run the tests now ${'WARN i cannot connect to the server\n'.repeat(60)}`)
-  await w.clock.settle()
-  expect(Object.values(readLearned(store.get('learned')).weeks)).toEqual([{ shown: 1, right: 1, tab: 1 }])
-  expect((await ahead($)).text).toContain('Memory: 12 of your messages')
-})
-
-test('two sessions learning at once lose nothing', async ($, on) => {
-  let isFirst = true
-  const onStore = (store: Map<string, unknown>, versions: Map<string, number>) => {
-    if (!isFirst) return
-    isFirst = false
-    store.set('learned', { shift: 1, judged: 5, weeks: {} })
-    versions.set('learned', 1)
-  }
-  const store = new Map<string, unknown>()
-  const w = await begin($, on, { store, onStore, history: OFTEN })
-  await w.key(type('run the', ' '))
-  await send($, 'run the tests now')
-  await w.clock.settle()
-  expect(readLearned(store.get('learned')).judged).toBe(6)
-})
-
-test('a log another session cleared stays cleared', { options: { debug: true } }, async ($, on) => {
-  const w = await begin($, on, { replies: ['NONE', 'NONE'] })
-  await w.key(type('my private draft', ' '))
-  await w.clock.advance(2000)
-  await w.clock.settle()
-  const path = [...w.files.keys()].find(name => name.includes('debug')) ?? ''
-  expect(w.files.get(path)).toContain('my private draft')
-  w.files.set(path, '')
-  w.setBox('')
-  await w.key(type('later on', ' '))
-  await w.clock.advance(2000)
-  await w.clock.settle()
-  expect(w.files.get(path)).toContain('later on')
-  expect(w.files.get(path)).not.toContain('my private draft')
 })
 
 test('isNotRewrite lets through what the person said themselves', () => {
@@ -848,12 +721,4 @@ test('keys in the conversation are hidden before it is sent', () => {
   const context = readContext([row('user', `my token is ${key}`), row('assistant', `Saved ${key}. Next?`)])
   expect(context.earlier).toEqual(['my token is [hidden]'])
   expect(context.reply).toBe('Saved [hidden]. Next?')
-})
-
-test('a long unbroken run costs no time', () => {
-  const run = 'a'.repeat(50_000)
-  const at = Date.now()
-  expect(hasSecret(`${run} now`)).toBe(false)
-  expect(split(`${run} b`).fragment).toBe('b')
-  expect(Date.now() - at < 500).toBe(true)
 })

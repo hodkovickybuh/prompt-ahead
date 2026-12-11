@@ -1,24 +1,24 @@
 {
   "name": "prompt-ahead",
-  "version": "0.6.0",
-  "description": "Finishes what you type from what you typed before (dim text, Tab takes it) and gets better as it learns you; your answer when Claude asks you something; and ⌃G rewrites the draft into a better prompt.",
+  "version": "0.7.0",
+  "description": "Suggests the rest of what you type (Haiku, dim text, Tab takes it), your answer when Claude asks you something, and rewrites the draft into a better prompt on ⌃G.",
   "userConfig": {
     "enabled": {
       "type": "boolean",
       "title": "Suggest while typing",
-      "description": "Off: no dim text and no model calls while typing.",
+      "description": "Off: no suggestions and no model calls.",
       "default": true
     },
     "emptyBox": {
       "type": "boolean",
       "title": "Suggest in the empty box after a turn",
-      "description": "After a reply that asks you something, your likely answer waits in the empty box (Tab takes it). After other replies it stays empty and nothing is asked. /suggest works either way.",
+      "description": "After a reply that asks you something, your likely answer waits in the empty box (Tab takes it). After other replies the box stays empty and one cheap call keeps the cache warm. /suggest works either way.",
       "default": true
     },
     "model": {
       "type": "string",
       "title": "Model",
-      "description": "Full model id, asked when you pause and after a reply that asks something. Haiku 4.5 was as often right as Sonnet 5.5 and twice as fast (2026-12-11).",
+      "description": "Full model id for the suggestions. Haiku 4.5 answered in about 540 ms; Haiku 5.5 thinks first through this API and took about 900 ms (2026-10-22).",
       "default": "claude-haiku-4-5"
     },
     "fallbackModel": {
