@@ -1,15 +1,15 @@
 import type { EngineInterface, ModelCompleteResult, ModelForkResult, ModelTextBlock, PromptEditResult, Register, SessionMessage } from 'claude-code'
+import { emptyMemory, learn, ON_PAUSE, PHRASE_END, pick, remember, WHILE_TYPING } from './memory'
+import type { Memory, Pick } from './memory'
 
 // Dim text after what you are typing in the prompt box, like an editor's next
 // edit suggestions; the engine's own suggestions show only in an empty box.
 //
-// No keystroke ever waits for the model, and calls are spent only where a
-// reply can be used: right after a space (the reply covers the whole next
-// word), or once typing pauses for DEBOUNCE_MS, and never while a call on its
-// way can still answer the word being typed. When a reply lands, $.prompt.paint draws it over
-// the box as it stands then, minus whatever was typed since that matches it,
-// so a suggestion shows up while the person is still typing. A call is cut
-// only when the draft stops extending the text it was asked for.
+// The memory (memory.ts) answers each key at once, with no model: how the
+// person went on after the same words before, shown only when it is likely.
+// The model is asked once keys pause for DEBOUNCE_MS and the memory has
+// nothing; its reply is fitted to whatever was typed since, and shown by the
+// same measure. No keystroke ever waits for it.
 //
 // Tab takes it through a keybinding, `"tab": "command:ahead-take"` in the Chat
 // context: the editor relays to prompt.edit only keys that change the box, so
@@ -31,7 +31,7 @@ export const IMPROVE_SYSTEM = `You are a prompt editor, not an assistant. You ge
 
 Keep their intent and every concrete detail: names, paths, numbers, links, code. Add no requirement they did not ask for. Where "it", "this" or "that" is unclear, name what it refers to when the conversation makes that plain; else leave it as it is.
 
-Make it clear and direct: what they want first, then the specifics, constraints and what done looks like where they implied it. Fix spelling and grammar, drop filler and repetition. Keep their language (English or Czech) and their voice: they speak as "I" and tell the agent what to do, so "I see" stays "I see" and an ask stays an ask to the agent ("Check...", "Can you..."); never "you need to" about them. Keep it as short as the task allows: plain sentences, a short list only when the draft asks for several separate things. Never use a dash as punctuation (no em dash, no en dash, no " - "): use commas, periods or parentheses.
+Make it clear and direct: what they want first, then the specifics, constraints and what done looks like where they implied it. Fix spelling and grammar, drop filler and repetition. Keep the language the draft is in and their voice: they speak as "I" and tell the agent what to do, so "I see" stays "I see" and an ask stays an ask to the agent ("Check...", "Can you..."); never "you need to" about them. Keep it as short as the task allows: plain sentences, a short list only when the draft asks for several separate things. Never use a dash as punctuation (no em dash, no en dash, no " - "): use commas, periods or parentheses.
 
 A vague draft stays as vague as it is, only cleaner: never swap in an earlier request, never turn it into a question to them.
 <draft>fix it</draft> → Fix it.
@@ -42,17 +42,36 @@ A vague draft stays as vague as it is, only cleaner: never swap in an earlier re
 Reply with only the rewritten draft.`
 const IMPROVE_MAX_TOKENS = 2000
 // The model answering the draft instead of rewriting it (seen live on a vague
-// one, 2026-12-10): never put in the box.
-const NOT_A_REWRITE = /^(i (cannot|can't|can not|need more|am unable|'m unable|don't have|do not have)|(please|could you|can you) (clarify|provide|specify|share|tell me)|what (code|repository|file|project) )|\n\s*please (clarify|provide|specify)/i
-export const isNotRewrite = (text: string) => NOT_A_REWRITE.test(text.trim())
+// one, 2026-12-10): never put in the box. People write such openers too ("I
+// can't log in"), so it counts only when the words are not the draft's own.
+const ANSWER_OPENER = /^(i (cannot|can't|can not|need more|am unable|don't have|do not have)|i'm unable|(please|could you|can you) (clarify|provide|specify|share|tell me)|what (code|repository|file|project) )/i
+const ASKS_BACK = /\n\s*please (clarify|provide|specify)/i
+const wordsOf = (text: string) => (text.toLowerCase().replace(/['\u2019]/g, '').match(/[\p{L}\p{N}]{4,}/gu) ?? [])
+export function isNotRewrite(draft: string, text: string): boolean {
+  const asked = ASKS_BACK.exec(text)?.[1]
+  if (asked !== undefined && !draft.toLowerCase().includes(asked.toLowerCase())) return true
+  if (!ANSWER_OPENER.test(text.trim())) return false
+  const own = new Set(wordsOf(draft))
+  const words = wordsOf(text)
+  return words.filter(word => own.has(word)).length < words.length / 2
+}
+// The box shows a paste or an image as a tag; a rewrite without it loses it.
+export const keepsAttachments = (draft: string, text: string) =>
+  (draft.match(/\[(Pasted text|Image|\.\.\.Truncated text)[^\]]*\]/g) ?? []).every(tag => text.includes(tag))
+// A range keeps its meaning (10-20) and a list its lines.
+export const plainDashes = (text: string) => text
+  .replace(/(\d)[ \t]*[\u2013\u2014][ \t]*(?=\d)/g, '$1-')
+  .replace(/^([ \t]*)[\u2013\u2014][ \t]*/gm, '$1- ')
+  .replace(/[ \t]*[\u2013\u2014][ \t]*/g, ', ')
 const IMPROVE_TIMEOUT_MS = 30_000
 export const DEFAULT_MODEL = 'claude-haiku-4-5'
+const DEFAULT_FALLBACK = 'claude-haiku-5-5'
 
 // One system prompt for both tasks (0.5.0): finishing the draft (A) and the
 // empty box's next message (B). The prompt cache keys on the system prompt
 // first, so with one, the empty-box call after each turn writes the cache the
 // calls while typing then read. Tuned on 240 drafts cut from real Claude Code
-// sessions: whole suggestions right 43 (0.4.x prompt: 17), median 0.64 s.
+// sessions.
 export const SYSTEM = `You predict what a person types next in Claude Code, an AI coding agent that works in their terminal. You get examples of messages they typed before, their earlier messages in this conversation (oldest first) and the agent's last reply. Then one of two tasks:
 
 A. <message>their draft<|cursor|></message> asks you to finish the message they are typing. When they are in the middle of a word you are told the letters it starts with. Reply with the rest of their message, starting with that word written out in full, the letters they typed included.
@@ -73,7 +92,7 @@ Reply with the text alone: no quotes, no explanation. Always give your best gues
 // Task B's ask, after the same cached blocks as task A's.
 export const NEXT_TASK = '<next_message/>'
 
-// The reply ends by asking something or offering a choice. On 600 real turns
+// The reply ends by asking something or offering a choice. On about 300 real turns
 // the next message was guessed right about 1 time in 6 after such a reply and
 // 1 in 50 after any other (no prompt, context or sampling change moved
 // either), so only after such a reply is a guess shown.
@@ -96,30 +115,41 @@ const MAX_PASTE = 200
 const MAX_SUGGESTION = 160
 const MAX_TOKENS = 32
 const TIMEOUT_MS = 5000
+// The empty-box call runs while the person reads the reply: no rush. At 5 s
+// a slow moment cut it live (2026-12-11), and the guess was lost.
+const NEXT_TIMEOUT_MS = 15_000
 const ANSWERS_KEPT = 200
 const RECENT_KEPT = 12
 const LOG_FLUSH_MS = 2000
 // $.fs has no append: each flush writes the whole part, so a part is capped.
 const LOG_PART_LINES = 2000
-// While typing, a new call goes out once the newest one is this old; the
-// replies that land are fitted to whatever was typed meanwhile.
-// Mid-word, a call waits for this long a pause; after a space it goes at once.
-const DEBOUNCE_MS = 120
-// With MAX_INFLIGHT on their way, the box is looked at again after this.
-const TRAIL_MS = 200
+// The memory answers with the key itself. The model is asked only where the
+// memory is silent and keys pause this long: replayed on real messages, asking
+// at every word cost 11 calls a message and hardly added a right suggestion.
+const DEBOUNCE_MS = 400
 const MAX_INFLIGHT = 3
 const NEXT_MAX_TOKENS = 40
-// The person's past prompts (~/.claude/history.jsonl, its last HISTORY_BYTES):
-// STYLE_KEPT of them teach the model their voice, all of them fill a draft
-// that starts like one at once, with no model call once HISTORY_SURE long.
-const HISTORY_BYTES = 800_000
+// The person's past prompts (~/.claude/history.jsonl, its last MEMORY_BYTES,
+// read in parts): STYLE_KEPT of them teach the model their voice, all of them
+// are the memory that ranks every suggestion (memory.ts).
+const MEMORY_BYTES = 8_000_000
+const READ_BYTES = 800_000
 const STYLE_KEPT = 260
 const STYLE_CHARS = 220
-const HISTORY_MIN = 5
-// ponytail: a fixed length stands in for "sure"; tune from the debug log.
-const HISTORY_SURE = 12
+const WEEKS_KEPT = 12
+const GUESSES_KEPT = 60
 // A run like a key or a token: such a prompt is never reused or sent.
-const SECRET = /[A-Za-z0-9_+/=-]{24,}/
+// Known key prefixes, a long run with a digit in it, or 40+ base64 characters
+// of mixed case with a digit (AWS). A path or a link is none of these: each
+// part between slashes counts alone.
+const SECRET = new RegExp([
+  String.raw`\b(sk|pk|rk|ghp|gho|ghs|ghu|github_pat|glpat|xox[a-z]|hf|npm)[-_][\w-]{12,}`,
+  String.raw`\b(AKIA|AIza|eyJ)[\w-]{12,}`,
+  String.raw`(?<![\w+=-])(?=[\w+=-]*\d)[\w+=-]{24,}`,
+  String.raw`(?<![\w+/.~-])(?=[\w+/]*\d)(?=[\w+/]*[A-Z])(?=[\w+/]*[a-z])[A-Za-z0-9+][A-Za-z0-9+/]{39,}={0,2}(?![\w/.-])`,
+].join('|'))
+export const hasSecret = (text: string) => SECRET.test(text)
+export const hideSecrets = (text: string) => text.replace(new RegExp(SECRET.source, 'g'), '[hidden]')
 
 // The engine's suggestion prompt (2.1.291), so the empty-box suggestion
 // answers as the engine's own would; moved here from suggestion-fallback.
@@ -208,7 +238,8 @@ const firstWord = (text: string) => (text.trimStart().split(/\s/)[0] ?? '').repl
 export function judge(shown: Shown, sent: string): Verdict {
   if (shown.kind === 'draft' && !sent.startsWith(shown.draft)) return 'draft changed'
   const after = shown.kind === 'draft' ? sent.slice(shown.draft.length) : sent
-  if (flat(after).startsWith(flat(shown.rest))) return 'whole'
+  const [typed, guess] = [flat(after), flat(shown.rest)]
+  if (typed.startsWith(guess) && !/^[\p{L}\p{N}]/u.test(typed.slice(guess.trimEnd().length))) return 'whole'
   const word = firstWord(shown.rest)
   return word !== '' && firstWord(after) === word ? 'first word' : 'miss'
 }
@@ -216,10 +247,7 @@ export function judge(shown: Shown, sent: string): Verdict {
 export type Context = { earlier: string[]; reply: string }
 
 // The suggestion on screen: `rest` drawn after `draft`, the box's text then.
-// `canReplace`: a guess from history a model reply may still replace.
-// `by`: the call that drew it while its reply was still streaming in; its
-// final reply replaces it, or clears it when that comes to nothing.
-type Ghost = { draft: string; rest: string; canReplace?: boolean; by?: AbortController }
+type Ghost = { draft: string; rest: string; isOnEdit?: true }
 
 const TAG_BLOCK = /<(system-reminder|command-[\w-]+|local-command-[\w-]+)>[\s\S]*?<\/\1>/g
 const NOT_TYPED = /^(<|This session is being continued from a previous conversation|Caveat: The messages below were generated)/
@@ -230,9 +258,9 @@ export function readContext(rows: readonly SessionMessage[]): Context {
     .map(row => row.text.replace(TAG_BLOCK, '').trim())
     .filter(text => text !== '' && !NOT_TYPED.test(text))
     .slice(-EARLIER)
-    .map(text => text.slice(0, EARLIER_CHARS))
+    .map(text => hideSecrets(text).slice(0, EARLIER_CHARS))
   const last = rows.findLast(row => row.role === 'assistant' && row.text.trim() !== '')
-  return { earlier, reply: last?.text.trim().slice(-REPLY_CHARS) ?? '' }
+  return { earlier, reply: hideSecrets(last?.text.trim() ?? '').slice(-REPLY_CHARS) }
 }
 
 // An empty context tag left in confused the model, so absent ones are left out.
@@ -250,8 +278,9 @@ export function messagePart(draft: string): string {
 
 // The draft up to its last whitespace, and the word being typed after it.
 export function split(draft: string): { base: string; fragment: string } {
-  const fragment = /\S*$/.exec(draft)?.[0] ?? ''
-  return { base: draft.slice(0, draft.length - fragment.length), fragment }
+  let at = draft.length
+  while (at > 0 && !/\s/.test(draft[at - 1] ?? '')) at -= 1
+  return { base: draft.slice(0, at), fragment: draft.slice(at) }
 }
 
 
@@ -265,15 +294,20 @@ function contextParts(context: Context): string[] {
   return parts
 }
 
-export type History = { style: string; prompts: string[] }
+// The box shows a paste or an image as a tag.
+const HAS_TAG = /\[(Pasted|Image|\.\.\.Truncated)/
+
+export type History = { style: string; memory: Memory }
 
 // Typed by hand and safe to suggest again: not a command, a paste, an image
 // or a key.
 export const isReusable = (text: string) =>
-  text !== '' && !/^[/<!]/.test(text) && !text.includes('\n') && !/\[(Pasted|Image)/.test(text) && !SECRET.test(text)
+  text !== '' && !/^[/<!]/.test(text) && !HAS_TAG.test(text) && !SECRET.test(text)
 
-// Prompts typed by hand, newest first and each once, and the style block.
+// The memory of every prompt typed by hand, and the style block: the newest
+// short ones, each once.
 export function readHistory(raw: string): History {
+  const memory = emptyMemory()
   const typed: string[] = []
   for (const line of raw.split('\n')) {
     let display: unknown
@@ -285,29 +319,16 @@ export function readHistory(raw: string): History {
     if (typeof display !== 'string') continue
     const text = display.trim()
     if (!isReusable(text)) continue
-    typed.push(text)
+    remember(memory, text)
+    if (!text.includes('\n') && text.length <= STYLE_CHARS) typed.push(text)
   }
-  const seen = new Set<string>()
-  const prompts: string[] = []
+  const examples = new Map<string, string>()
   for (const text of typed.reverse()) {
-    const key = text.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    prompts.push(text)
+    if (examples.size === STYLE_KEPT) break
+    if (!examples.has(text.toLowerCase())) examples.set(text.toLowerCase(), text)
   }
-  const examples = prompts.filter(text => text.length <= STYLE_CHARS).slice(0, STYLE_KEPT).reverse()
-  const style = examples.length === 0 ? '' : `<examples_of_messages_they_typed>\n${examples.map(text => `- ${text}`).join('\n')}\n</examples_of_messages_they_typed>`
-  return { style, prompts }
-}
-
-// The rest of the newest past prompt that starts with the draft.
-export function fromHistory(prompts: readonly string[], draft: string): string | undefined {
-  if (draft.trim().length < HISTORY_MIN) return undefined
-  const lower = draft.toLowerCase()
-  const hit = prompts.find(text => text.length > draft.length && text.toLowerCase().startsWith(lower))
-  // Cut at the phrase end like the model's: right whole 3 times in 17 on
-  // real drafts, against 1 for the whole past prompt.
-  return hit === undefined ? undefined : cutLong(cutPhrase(hit.slice(draft.length), true).text)
+  const list = [...examples.values()].reverse().map(text => `- ${text}`).join('\n')
+  return { style: list === '' ? '' : `<examples_of_messages_they_typed>\n${list}\n</examples_of_messages_they_typed>`, memory }
 }
 
 function cutLong(text: string): string {
@@ -322,31 +343,18 @@ function cutLong(text: string): string {
 const COMMENTARY = /^(i (cannot|can't|can not|am unable|'m unable|don't|do not|am not sure|'m not sure)|sorry\b|as an ai\b)|\b(complete|predict|continue) (this|the) (message|text)\b|\b(this|the) (message|text|draft) (appears|seems|is) (to be )?(incomplete|unclear|fragment)|\b(the user'?s?|their) (style|voice|examples?|draft)\b|\bfrom the examples\b|^(looking at|based on) (the|their|this)\b/i
 export const isCommentary = (text: string) => COMMENTARY.test(text.trim())
 
-// Where the phrase being typed ends: punctuation before a space or the end
-// (not the dot in a path), or a joining word that starts a new thought. On
-// real drafts a suggestion cut there was right whole 43 times in 240, against
-// 34 uncut: they take all of it or none.
-const PHRASE_END = /[?!.,;:]+(?=\s|$)|\s(?:and|but|so|or|also|like)\s/i
-// `isExact` (a past prompt, word for word): punctuation that ends it stays.
-export function cutPhrase(rest: string, isExact = false): { text: string; isCut: boolean } {
-  const end = PHRASE_END.exec(rest)
-  const at = end?.index ?? -1
-  if (at <= 0 || rest.slice(0, at).trim() === '') return { text: rest, isCut: false }
-  if (isExact && at + (end?.[0].length ?? 0) === rest.length) return { text: rest, isCut: false }
-  return { text: rest.slice(0, at), isCut: true }
+// The phrase being typed, without what comes after it: they take all of a
+// suggestion or none.
+export function cutPhrase(rest: string): { text: string; isCut: boolean } {
+  const at = PHRASE_END.exec(rest)?.index ?? -1
+  return at <= 0 || rest.slice(0, at).trim() === '' ? { text: rest, isCut: false } : { text: rest.slice(0, at), isCut: true }
 }
 
-// A reply still streaming in: what can be drawn now, and whether it is
-// final (its phrase ended or its line did, so the rest need not be read).
-// Drawn from two whole words; a word still arriving is never drawn.
-export function parsePartial(raw: string, draft: string): { rest: string; isFinal: boolean } | undefined {
-  const isLineDone = /\S[^\n]*\n/.test(raw)
-  const text = isLineDone ? raw : raw.replace(/\S+$/, '')
-  const rest = parseWhole(text, draft)
-  if (rest === undefined) return undefined
-  const { text: phrase, isCut } = cutPhrase(rest)
-  if (isCut || isLineDone) return { rest: cutLong(phrase), isFinal: true }
-  return phrase.trim().split(/\s+/).length >= 2 ? { rest: cutLong(phrase), isFinal: false } : undefined
+// A reply still streaming in has its whole phrase: the rest need not be read.
+export function isPhraseDone(raw: string, draft: string): boolean {
+  if (/\S[^\n]*\n/.test(raw)) return true
+  const rest = parseWhole(raw.replace(/\S+$/, ''), draft)
+  return rest !== undefined && cutPhrase(rest).isCut
 }
 
 // The model's reply as the text to draw after the draft; undefined for none.
@@ -378,6 +386,25 @@ function quantile(values: readonly number[], at: number): number {
 type Tally = { shown: number; tab: number } & Record<Verdict, number>
 const tally = (): Tally => ({ shown: 0, tab: 0, whole: 0, 'first word': 0, miss: 0, 'draft changed': 0 })
 
+// Kept between sessions: how far this person's hit rate has moved the bar,
+// and how the suggestions they saw did, by week.
+type Week = { shown: number; right: number; tab: number }
+export type Learned = { shift: number; judged: number; weeks: Record<string, Week> }
+const unlearned = (): Learned => ({ shift: 0, judged: 0, weeks: {} })
+const LEARNED = 'learned'
+
+export function readLearned(value: unknown): Learned {
+  const held = value as Partial<Learned> | undefined
+  if (typeof held?.shift !== 'number' || !Number.isFinite(held.shift) || typeof held.weeks !== 'object' || held.weeks === null) return unlearned()
+  return { shift: held.shift, judged: Number(held.judged) || 0, weeks: held.weeks }
+}
+
+// The Monday a moment falls in, as 2026-12-07.
+export const weekOf = (ms: number): string => {
+  const day = new Date(ms)
+  return new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate() - ((day.getUTCDay() + 6) % 7))).toISOString().slice(0, 10)
+}
+
 // One session's state; the module's variables start over at a reload.
 type State = {
   isEnabled: boolean
@@ -391,11 +418,22 @@ type State = {
   // box shows it again whenever it is emptied, after a fill as well.
   proposed?: string
   history: History
-  isTrailing: boolean
+  // The end of the conversation, as text: names it holds are likelier.
+  talk: string
+  // The box as last typed in, tags and all: what is sent has pastes written out.
+  boxText: string
+  // The model's newest reply, for `draft`: scored again as more is typed.
+  reply?: { draft: string; rest: string }
+  // What was thought likeliest at each step, shown or not: judged by what is
+  // sent, which moves the bar (learned).
+  guesses: { draft: string; rest: string; chance: number }[]
+  learned: Learned
   failStreak: number
   isPaused: boolean
   // Bumped by every key: a debounced ask fires only if no key came since.
   keySeq: number
+  // keySeq when the box last came to rest: equal to it, no key came since.
+  restSeq: number
   improveModel: string
   isImproving: boolean
   // The last ⌃G: pressed again on the text it wrote, it gives the draft back.
@@ -411,7 +449,7 @@ type State = {
   score: { draft: Tally; empty: Tally }
   turns: { seq: number; hasEngineProposed: boolean; pending?: { cancel(): void } }
   // The debug log: one JSON line per event, this session's own file.
-  log?: { path: string; lines: string[]; isDirty: boolean; part: number }
+  log?: { path: string; lines: string[]; isDirty: boolean; part: number; flushed: number }
   stats: {
     asked: number; suggested: number; silent: number; cut: number; failed: number; lastError: string
     answerMs: number[]; taken: number; wordsTaken: number; charsTypedThrough: number
@@ -438,9 +476,13 @@ function log(s: State, event: Record<string, unknown>): void {
 async function flush($: EngineInterface, s: State): Promise<void> {
   if (s.log === undefined || !s.log.isDirty) return
   s.log.isDirty = false
+  // Another session's /ahead clear emptied it: what was in it stays gone.
+  if (s.log.flushed > 0 && (await $.fs.stat(s.log.path)).size === 0) s.log.lines = s.log.lines.slice(s.log.flushed)
   const written = s.log.lines.length
   await $.fs.write(s.log.path, written > 0 ? `${s.log.lines.slice(0, written).join('\n')}\n` : '')
+  s.log.flushed = written
   if (written >= LOG_PART_LINES) {
+    s.log.flushed = 0
     s.log.part += 1
     s.log.path = s.log.path.replace(/(-part\d+)?\.jsonl$/, `-part${s.log.part}.jsonl`)
     // Lines logged while the write ran go to the next part.
@@ -450,10 +492,10 @@ async function flush($: EngineInterface, s: State): Promise<void> {
 }
 
 async function startLog($: EngineInterface, s: State): Promise<void> {
-  const home = await homeDir($)
+  const home = await claudeDir($)
   if (home === undefined) return
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  s.log = { path: `${home}/.claude/prompt-ahead-debug/${stamp}-${Math.random().toString(36).slice(2, 8)}.jsonl`, lines: [], isDirty: false, part: 1 }
+  s.log = { path: `${home}/prompt-ahead-debug/${stamp}-${Math.random().toString(36).slice(2, 8)}.jsonl`, lines: [], isDirty: false, part: 1, flushed: 0 }
   log(s, { event: 'start', model: s.model, draftSystem: SYSTEM, emptyBoxTask: NEXT_TASK })
   $.clock.every(LOG_FLUSH_MS, () => {
     flush($, s).catch(() => undefined)
@@ -462,10 +504,13 @@ async function startLog($: EngineInterface, s: State): Promise<void> {
 
 // /ahead clear: empties every debug log, this session's included.
 async function clearLogs($: EngineInterface, s: State): Promise<string> {
-  const home = await homeDir($)
-  if (s.log !== undefined) s.log.lines = []
+  const home = await claudeDir($)
+  if (s.log !== undefined) {
+    s.log.lines = []
+    s.log.flushed = 0
+  }
   if (home === undefined) return 'No home folder: nothing cleared.'
-  const dir = `${home}/.claude/prompt-ahead-debug`
+  const dir = `${home}/prompt-ahead-debug`
   if (!(await $.fs.exists(dir))) return 'No debug logs to clear.'
   const files = (await $.fs.list(dir)).filter(entry => entry.name.endsWith('.jsonl'))
   for (const file of files) await $.fs.write(`${dir}/${file.name}`, '')
@@ -474,14 +519,20 @@ async function clearLogs($: EngineInterface, s: State): Promise<string> {
 
 const ghostOf = (at: number, rest: string) => ({ start: at, end: at, virtualText: rest, dimColor: true })
 
-// HOME, or USERPROFILE on Windows.
-async function homeDir($: EngineInterface): Promise<string | undefined> {
-  return (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'))
+// Claude Code's own folder: CLAUDE_CONFIG_DIR, else .claude in the home
+// folder. USERPROFILE is set on Windows only, where Git Bash's HOME is no
+// path the engine can open.
+async function claudeDir($: EngineInterface): Promise<string | undefined> {
+  const own = await $.env.get('CLAUDE_CONFIG_DIR')
+  if (own) return own
+  const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+  return home === undefined ? undefined : `${home}/.claude`
 }
 
-function paint(s: State, box: PromptEditResult, rest: string, was?: Ghost): PromptEditResult {
-  if (rest === '') return box
-  s.shown = { draft: box.text, rest, ...(was?.by !== undefined && { by: was.by }) }
+function paint(s: State, box: PromptEditResult, rest: string): PromptEditResult {
+  // `isOnEdit`: drawn by the key's own answer, which stands until the next
+  // key. Painting over it could draw two, so land leaves it be.
+  s.shown = { draft: box.text, rest, isOnEdit: true }
   return { ...box, decorations: [...(box.decorations ?? []), ghostOf(box.text.length, rest)] }
 }
 
@@ -498,12 +549,15 @@ export function isAskable(text: string): boolean {
 
 async function loadHistory($: EngineInterface, s: State): Promise<void> {
   try {
-    const home = await homeDir($)
+    const home = await claudeDir($)
     if (home === undefined) return
-    const path = `${home}/.claude/history.jsonl`
+    const path = `${home}/history.jsonl`
     if (!(await $.fs.exists(path))) return
     const { size } = await $.fs.stat(path)
-    const raw = await $.fs.read(path, { offset: Math.max(0, size - HISTORY_BYTES), length: HISTORY_BYTES })
+    // In parts: one read is capped.
+    let raw = ''
+    for (let offset = Math.max(0, size - MEMORY_BYTES); offset < size; offset += READ_BYTES)
+      raw += await $.fs.read(path, { offset, length: Math.min(READ_BYTES, size - offset) })
     s.history = readHistory(raw)
   } catch {
     // No history: suggestions still come, in a plainer voice.
@@ -516,6 +570,7 @@ function loadContext($: EngineInterface, s: State): Promise<Context> {
     s.contextId = id
     s.context = $.session.messages().then(readContext, () => ({ earlier: [], reply: '' })).then(context => {
       log(s, { event: 'context', id, ...context })
+      s.talk = `${context.reply.slice(-600)} ${context.earlier.slice(-2).join(' ')}`
       return context
     })
   }
@@ -526,46 +581,49 @@ function loadContext($: EngineInterface, s: State): Promise<Context> {
 // and its reply is fitted to what was typed (land).
 export const covers = (a: string, b: string) => b.startsWith(a) && !/\s/.test(b.slice(a.length))
 
-// When to ask: at once after a space or a Tab, else once keys pause for
-// DEBOUNCE_MS. A burst of keys costs one call, not one per key.
-function schedule($: EngineInterface, s: State, draft: string): void {
-  s.keySeq += 1
-  if (split(draft).fragment === '') return startAsk($, s, draft)
+// Looks at the box once keys pause for DEBOUNCE_MS: a burst of keys, or a held
+// Backspace, costs one call at most.
+function schedule($: EngineInterface, s: State): void {
   const seq = s.keySeq
   $.clock.after(DEBOUNCE_MS, () => {
-    if (seq === s.keySeq) askIfNeeded($, s).catch(error => $.ui.log(`prompt-ahead: ${String(error)}`))
+    if (seq !== s.keySeq) return
+    s.restSeq = seq
+    askIfNeeded($, s).catch(error => $.ui.log(`prompt-ahead: ${String(error)}`))
   })
 }
 
-// Asks for the box as it stands, unless it is drawn, covered or not askable.
+// The box at rest: what the memory or the newest reply has for it is drawn,
+// else the model is asked, unless it is covered or not askable.
 async function askIfNeeded($: EngineInterface, s: State): Promise<void> {
   const box = await $.prompt.read()
   if (!s.isEnabled || !s.isInteractive || s.isOverLimit || s.isImproving) return
-  // Drawn already, unless it is a short guess from history the model may beat.
-  const isDrawn = s.shown?.draft === box.text && !s.shown.canReplace
-  if (box.cursor !== box.text.length || isDrawn || !isAskable(box.text)) return
+  if (box.cursor !== box.text.length || s.shown?.draft === box.text || !isAskable(box.text)) return
+  const left = replyFor(s, box.text)
+  const found = choose(s, box.text, left, ON_PAUSE)
+  if (found !== undefined) return draw($, s, box.text, found)
+  if (left !== undefined) return
   startAsk($, s, box.text)
 }
 
 // Sends a call for `draft`, unless one on its way covers it, or MAX_INFLIGHT
-// are on their way: then the box is looked at again after TRAIL_MS. Calls are
+// are on their way: then the box is looked at again after another pause. Calls are
 // never cut to make room: one that lands late can still fit what was typed.
 function startAsk($: EngineInterface, s: State, draft: string): void {
   if (s.isPaused) return
   if (s.inflight.some(entry => covers(entry.draft, draft))) return
   if (s.inflight.length >= MAX_INFLIGHT) {
-    trail($, s)
+    schedule($, s)
     return
   }
   const controller = new AbortController()
   s.inflight = [...s.inflight, { draft, controller }]
   $.clock.after(0, () => {
     ask($, s, draft, controller)
-      // Nothing usable for `draft`: take back an early drawing, and the box
-      // may have moved on meanwhile.
       .then(async rest => {
         if (rest !== undefined) return land($, s, draft, rest)
-        await unland($, s, controller)
+        // Cut by a key: that key has scheduled its own ask. Asking here too
+        // sent one call per key while Backspace was held.
+        if (controller.signal.aborted) return
         return recheck($, s, draft)
       })
       .catch(error => {
@@ -591,16 +649,7 @@ function failed($: EngineInterface, s: State): void {
 
 async function recheck($: EngineInterface, s: State, draft: string): Promise<void> {
   const box = await $.prompt.read()
-  if (box.text !== draft) await askIfNeeded($, s)
-}
-
-function trail($: EngineInterface, s: State): void {
-  if (s.isTrailing) return
-  s.isTrailing = true
-  $.clock.after(TRAIL_MS, () => {
-    s.isTrailing = false
-    askIfNeeded($, s).catch(error => $.ui.log(`prompt-ahead: ${String(error)}`))
-  })
+  if (box.text !== draft) schedule($, s)
 }
 
 // Cuts the calls whose text the box no longer extends, and forgets them now.
@@ -609,46 +658,65 @@ function cutStale(s: State, text: string): void {
   s.inflight = s.inflight.filter(entry => text.startsWith(entry.draft))
 }
 
-// A reply for `draft` landed: draw what is left of it after what was typed
-// since, or ask again for the box as it stands when it no longer fits.
-// `by` set: a reply still streaming in, drawn early and quietly.
-async function land($: EngineInterface, s: State, draft: string, rest: string, by?: AbortController): Promise<void> {
-  const box = await $.prompt.read()
-  const isAtEnd = box.cursor === box.text.length
-  const typed = box.text.startsWith(draft) ? box.text.slice(draft.length) : undefined
-  const fits = isAtEnd && typed !== undefined && rest.startsWith(typed) && rest.length > typed.length
-  if (by !== undefined && !fits) return
-  if (!fits) {
-    log(s, { event: 'late', draft, suggestion: rest, now: box.text })
-    note(s, `${tail(draft)}: ${JSON.stringify(rest)} no longer fits ${tail(box.text)}`)
-    if (s.shown === undefined) await askIfNeeded($, s)
-    return
-  }
-  const left = rest.slice((typed ?? '').length)
-  const shown = s.shown
-  // Another reply already drew one for this text: keep it, no flicker. A
-  // guess from history, or a reply still streaming in, gives way.
-  const isOurs = by !== undefined ? shown?.by === by : shown?.by !== undefined
-  if (shown !== undefined && shown.draft === box.text && (shown.rest === left || !(shown.canReplace || isOurs))) {
-    // The streamed drawing was already the whole reply: it is now the final one.
-    if (by === undefined && shown.by !== undefined && shown.rest === left) {
-      s.shown = { draft: shown.draft, rest: left }
-      sawSuggestion(s, { kind: 'draft', draft: box.text, rest: left })
-    }
-    return
-  }
-  const { isPainted } = await $.prompt.paint({ text: box.text, decorations: [ghostOf(box.text.length, left)] })
-  if (!isPainted) return
-  s.hasPaint = true
-  s.shown = { draft: box.text, rest: left, ...(by !== undefined && { by }) }
-  if (by === undefined) sawSuggestion(s, { kind: 'draft', draft: box.text, rest: left })
+// What the newest reply still offers for `text`: undefined once what was typed
+// left it, or used it up.
+function replyFor(s: State, text: string): string | undefined {
+  if (s.reply === undefined || !text.startsWith(s.reply.draft)) return undefined
+  const typed = text.slice(s.reply.draft.length)
+  const left = s.reply.rest.slice(typed.length)
+  return s.reply.rest.startsWith(typed) && left.trim() !== '' ? left : undefined
 }
 
-// The streamed reply came to nothing: take back what it drew early.
-async function unland($: EngineInterface, s: State, by: AbortController): Promise<void> {
-  if (s.shown?.by !== by) return
-  s.shown = undefined
-  await $.prompt.paint({ decorations: [] })
+// The ending worth showing for `draft`, out of the model's and the memory's.
+function choose(s: State, draft: string, reply: string | undefined, bar: number): Pick | undefined {
+  const { shown, best } = pick(s.history.memory, draft, reply, s.talk, s.learned.shift, bar)
+  // With no reply yet, only what is shown counts: the model has its say next.
+  const judged = reply === undefined ? shown : best
+  if (judged !== undefined && s.guesses[s.guesses.length - 1]?.draft !== draft) s.guesses = [...s.guesses, { draft, rest: judged.rest, chance: judged.chance }].slice(-GUESSES_KEPT)
+  return shown
+}
+
+// A reply for `draft` landed: draw the likeliest ending for the box as it
+// stands now, or ask again when it no longer fits.
+async function land($: EngineInterface, s: State, draft: string, rest: string): Promise<void> {
+  const box = await $.prompt.read()
+  const held = s.reply
+  s.reply = { draft, rest }
+  if (replyFor(s, box.text) === undefined) s.reply = held
+  const left = box.cursor === box.text.length ? replyFor(s, box.text) : undefined
+  if (left === undefined) {
+    log(s, { event: 'late', draft, suggestion: rest, now: box.text })
+    note(s, `${tail(draft)}: ${JSON.stringify(rest)} no longer fits ${tail(box.text)}`)
+    if (s.shown === undefined) schedule($, s)
+    return
+  }
+  // One is drawn for this text already: keep it, no flicker.
+  if (s.shown?.draft === box.text) return
+  const found = choose(s, box.text, left, s.restSeq === s.keySeq ? ON_PAUSE : WHILE_TYPING)
+  if (found === undefined) {
+    log(s, { event: 'held', draft: box.text, suggestion: left })
+    note(s, `${tail(box.text)}: ${JSON.stringify(left)} held back, not likely enough`)
+    return
+  }
+  await draw($, s, box.text, found)
+}
+
+// Draws between keys.
+async function draw($: EngineInterface, s: State, text: string, found: Pick): Promise<void> {
+  const seq = s.keySeq
+  // Set first: a key that comes during the paint must clear it.
+  s.hasPaint = true
+  const { isPainted } = await $.prompt.paint({ text, decorations: [ghostOf(text.length, found.rest)] })
+  if (!isPainted) return
+  // A key came while it was painted: that key's answer owns the screen now.
+  if (seq !== s.keySeq) return
+  s.shown = { draft: text, rest: found.rest }
+  saw(s, text, found)
+}
+
+function saw(s: State, draft: string, found: Pick): void {
+  log(s, { event: 'shown', draft, suggestion: found.rest, chance: Number(found.chance.toFixed(2)), from: found.isFromMemory ? 'memory' : 'model' })
+  sawSuggestion(s, { kind: 'draft', draft, rest: found.rest })
 }
 
 function sawSuggestion(s: State, shown: Shown): void {
@@ -666,39 +734,39 @@ const cacheOf = (reply: Reply) => ('usage' in reply ? { read: reply.usage.cache_
 // A reply read to its end, or cut once `onText` had all it needed.
 type Reply = ModelCompleteResult | { isAnswered: true; text: string; isEarly: true }
 
-async function complete($: EngineInterface, s: State, prompt: string, signal: AbortSignal, system = SYSTEM, maxTokens = MAX_TOKENS, context = '', onText?: (text: string) => Promise<boolean>): Promise<Reply> {
+async function complete($: EngineInterface, s: State, prompt: string, signal: AbortSignal, system = SYSTEM, maxTokens = MAX_TOKENS, context = '', onText?: (text: string) => boolean, timeoutMs = TIMEOUT_MS): Promise<Reply> {
   const blocks: ModelTextBlock[] = [
     ...(s.history.style === '' ? [] : [{ text: `${s.history.style}\n\n`, cache: true as const }]),
     ...(context === '' ? [] : [{ text: `${context}\n\n`, cache: true as const }]),
     { text: prompt },
   ]
-  const request = { system, prompt: blocks, maxTokens, timeoutMs: TIMEOUT_MS }
+  const request = { system, prompt: blocks, maxTokens, timeoutMs }
+  const model = s.model
   const canFallBack = s.fallback !== '' && s.model !== s.fallback
   // Streamed: `onText` sees the reply grow and says when it has enough;
   // leaving the loop cancels the rest, which is then never paid for.
   const send = async (model: string): Promise<Reply> => {
     if (onText === undefined) return $.model.complete({ model, ...request }, { signal })
     const stream = $.model.stream({ model, ...request }, { signal })
+    // Leaving the loop early, or a throw in it, rejects `result` unheard.
+    stream.result.catch(() => undefined)
     let text = ''
     for await (const chunk of stream) {
       text += chunk.text
-      if (await onText(text)) {
-        // Leaving the loop closes the stream, which rejects `result`.
-        stream.result.catch(() => undefined)
-        return { isAnswered: true, text, isEarly: true }
-      }
+      if (onText(text)) return { isAnswered: true, text, isEarly: true }
     }
     return stream.result
   }
   try {
-    const reply = await send(s.model)
+    const reply = await send(model)
     const isRefused = !reply.isAnswered && reply.reason === 'api-error' && reply.error === 'model_not_found'
     if (!isRefused || !canFallBack) return reply
   } catch (error) {
     // The engine refuses to send for a model it blocks; it rejects then.
     if (!canFallBack) throw error
   }
-  void $.ui.toast(`prompt-ahead: ${s.model} was refused, suggesting with ${s.fallback} for the rest of this session`)
+  // Two calls can be refused at once: said once.
+  if (s.model === model) void $.ui.toast(`prompt-ahead: ${model} was refused, suggesting with ${s.fallback} for the rest of this session`)
   s.model = s.fallback
   return send(s.model)
 }
@@ -709,16 +777,7 @@ async function ask($: EngineInterface, s: State, draft: string, controller: Abor
     const contextId = s.contextId
     const shared = contextParts(context).join('\n\n')
     const startedAt = await $.clock.now()
-    let drawn = ''
-    const reply = await complete($, s, messagePart(draft), controller.signal, SYSTEM, MAX_TOKENS, shared, async text => {
-      const part = parsePartial(text, draft)
-      if (part === undefined || part.isFinal) return part !== undefined
-      if (part.rest !== drawn) {
-        drawn = part.rest
-        await land($, s, draft, part.rest, controller)
-      }
-      return false
-    })
+    const reply = await complete($, s, messagePart(draft), controller.signal, SYSTEM, MAX_TOKENS, shared, text => isPhraseDone(text, draft))
     s.stats.asked += 1
     const ms = (await $.clock.now()) - startedAt
     if (reply.isAnswered) {
@@ -776,8 +835,8 @@ async function take($: EngineInterface, s: State): Promise<void> {
     s.stats.taken += 1
     s.stats.wordsTaken += ghost.rest.trim().split(/\s+/).length
     // What comes after it, without waiting for a key.
-    const after = ghost.draft + ghost.rest
-    if (isAskable(after)) startAsk($, s, after)
+    s.keySeq += 1
+    schedule($, s)
     return
   }
   // The binding takes Tab before the editor can take the empty box's
@@ -826,13 +885,9 @@ async function suggestAfterTurn($: EngineInterface, s: State, seq: number): Prom
   const context = await loadContext($, s)
   const shared = contextParts(context).join('\n\n')
   if (!isAsking(context.reply)) {
-    // No guess worth showing, but the call still writes this turn's context
-    // to the cache the calls while typing read: one token of output.
-    const warm = await complete($, s, NEXT_TASK, new AbortController().signal, SYSTEM, 1, shared)
-    log(s, { event: 'empty-box-call', ms: (await $.clock.now()) - startedAt, cache: cacheOf(warm), warmOnly: true })
-    return skip('the reply asks nothing, so no guess is shown (the cache is warmed)')
+    return skip('the reply asks nothing, so a guess would rarely be right')
   }
-  const reply = await complete($, s, NEXT_TASK, new AbortController().signal, SYSTEM, NEXT_MAX_TOKENS, shared)
+  const reply = await complete($, s, NEXT_TASK, new AbortController().signal, SYSTEM, NEXT_MAX_TOKENS, shared, undefined, NEXT_TIMEOUT_MS)
   const ms = (await $.clock.now()) - startedAt
   if (!reply.isAnswered) return skip(`no answer (${reply.reason})`)
   if (!isStillSkipped(s, seq)) return skip('a newer turn started')
@@ -880,9 +935,13 @@ async function improve($: EngineInterface, s: State): Promise<void> {
       return void $.ui.toast(`prompt-ahead: could not improve it (${why})`)
     }
     // No em or en dashes, held even when the model slips.
-    const text = reply.text.trim().replace(/\s*[\u2014\u2013]\s*/g, ', ')
-    log(s, { event: 'improve', draft, improved: text, ms })
-    if (text === '' || isNotRewrite(text))
+    const text = plainDashes(reply.text.trim())
+    log(s, { event: 'improve', model: reply.model, draft, improved: text, ms })
+    if (reply.usage.output_tokens >= IMPROVE_MAX_TOKENS)
+      return void $.ui.toast('prompt-ahead: the draft is too long to rewrite whole, so it was left as it is')
+    if (!keepsAttachments(draft, text))
+      return void $.ui.toast('prompt-ahead: the rewrite lost a pasted text or an image, so your draft was left as it is')
+    if (text === '' || isNotRewrite(draft, text))
       return void $.ui.toast('prompt-ahead: the model answered instead of rewriting, so your draft was left as it is')
     if ((await $.prompt.read()).text !== box.text)
       return void $.ui.toast('prompt-ahead: you changed the draft meanwhile, so it was left as it is')
@@ -924,8 +983,39 @@ async function suggestNow($: EngineInterface, s: State): Promise<void> {
   }
 }
 
+// What was sent says which guesses were right: the bar moves, and the week's
+// count with it. Read and written at once, as other sessions share the store.
+async function learnFrom($: EngineInterface, s: State, sent: string): Promise<void> {
+  const guesses = s.guesses.filter(guess => sent.startsWith(guess.draft))
+  const seen = s.pending.filter(shown => shown.kind === 'draft' && sent.startsWith(shown.draft))
+  s.guesses = []
+  if (guesses.length === 0 && seen.length === 0) return
+  const key = weekOf(await $.clock.now())
+  // Another session may write between the read and the write: then again.
+  for (let tries = 0; tries < 5; tries++) {
+    const { value, version } = await $.store.get(LEARNED, { isVersioned: true })
+    const held = readLearned(value)
+    const week = held.weeks[key] ?? { shown: 0, right: 0, tab: 0 }
+    const weeks = { ...held.weeks, [key]: {
+      shown: week.shown + seen.length,
+      right: week.right + seen.filter(shown => judge(shown, sent) === 'whole').length,
+      tab: week.tab + seen.filter(shown => shown.via === 'tab').length,
+    } }
+    const learned: Learned = {
+      shift: guesses.reduce((at, guess) => learn(at, guess.chance, judge({ kind: 'draft', ...guess }, sent) === 'whole'), held.shift),
+      judged: held.judged + guesses.length,
+      weeks: Object.fromEntries(Object.entries(weeks).sort().slice(-WEEKS_KEPT)),
+    }
+    const { isSet } = await $.store.set(LEARNED, learned, { ifVersion: version })
+    if (isSet) {
+      s.learned = learned
+      return
+    }
+  }
+}
+
 function judgeSent(s: State, sent: string): void {
-  if (s.pending.length === 0) return
+  if (s.pending.length === 0 && s.log === undefined) return
   const verdicts = s.pending.map(shown => {
     const verdict = judge(shown, sent)
     s.score[shown.kind][verdict] += 1
@@ -947,6 +1037,9 @@ function report(s: State): string {
   if (stats.answerMs.length > 0)
     lines.push(`Answer time: median ${quantile(stats.answerMs, 0.5)} ms, slowest 10% from ${quantile(stats.answerMs, 0.9)} ms (last ${stats.answerMs.length} answers).`)
   lines.push(`Typed through: ${stats.charsTypedThrough} characters.`)
+  lines.push(`Memory: ${s.history.memory.texts.length} of your messages, ${s.learned.judged} guesses judged by what you sent; bar moved by ${s.learned.shift.toFixed(2)}.`)
+  for (const [week, { shown, right, tab }] of Object.entries(s.learned.weeks))
+    lines.push(`  week of ${week}: ${shown} shown, ${right} right (${shown === 0 ? 0 : Math.round((100 * right) / shown)}%), ${tab} taken with Tab`)
   lines.push('Hit rates this session:', rates('in the draft', s.score.draft), rates('empty box', s.score.empty))
   lines.push(s.log !== undefined ? `Debug log: ${s.log.path} (/ahead clear empties all of them)` : 'Debug log: off (turn on "Debug log" in /config)')
   if (s.isOverLimit) lines.push('Paused: a rate limit window is at 100%.')
@@ -961,14 +1054,19 @@ export const register: Register = (on, options) => {
     isInteractive: true,
     isOverLimit: false,
     model: String(options.model || DEFAULT_MODEL),
-    fallback: String(options.fallbackModel ?? ''),
+    // Unset: the manifest's default; set to empty: no fallback.
+    fallback: String(options.fallbackModel ?? DEFAULT_FALLBACK),
     contextId: 0,
-    history: { style: '', prompts: [] },
+    history: { style: '', memory: emptyMemory() },
+    talk: '',
+    boxText: '',
+    guesses: [],
+    learned: unlearned(),
     inflight: [],
-    isTrailing: false,
     failStreak: 0,
     isPaused: false,
     keySeq: 0,
+    restSeq: -1,
     improveModel: String(options.improveModel || DEFAULT_IMPROVE_MODEL),
     isImproving: false,
     hasPaint: false,
@@ -990,6 +1088,7 @@ export const register: Register = (on, options) => {
     // Read ahead, so the first key of the session does not wait for them.
     if (e.isInteractive && (s.isEnabled || s.isEmptyBox)) {
       void loadHistory($, s)
+      void $.store.get(LEARNED).then(value => { s.learned = readLearned(value) }, () => undefined)
       void loadContext($, s)
     }
     return next(e)
@@ -1039,16 +1138,43 @@ export const register: Register = (on, options) => {
 
   // What the person sends judges every suggestion they saw for it.
   on('prompt.submit', async ($, e, next) => {
-    if (e.command === undefined && e.text.trim() !== '') {
-      judgeSent(s, e.text)
-      const text = e.text.trim()
-      if (isReusable(text)) s.history.prompts = [text, ...s.history.prompts.filter(p => p.toLowerCase() !== text.toLowerCase())]
+    // Not a scheduled prompt, a notification or another agent's message.
+    const isTheirs = (e.origin.kind === 'composer' || e.origin.kind === 'bridge') && e.isMeta !== true
+    if (isTheirs && e.command === undefined && e.text.trim() !== '') {
+      // A paste arrives here written out; the box held a tag in its place.
+      const sent = HAS_TAG.test(s.boxText) ? s.boxText : e.text
+      s.boxText = ''
+      // Runs up to its first await before judgeSent empties what was shown.
+      learnFrom($, s, sent).catch(error => $.ui.log(`prompt-ahead: ${String(error)}`))
+      judgeSent(s, sent)
+      s.reply = undefined
+      s.shown = undefined
+      const text = sent.trim()
+      if (isReusable(text)) remember(s.history.memory, text)
     }
     return next(e)
   })
 
-  // A turn clears the empty box's suggestion; a new one comes after it.
+  // /clear, /resume, /branch, /rewind: another conversation, so nothing of the
+  // last one may be suggested from or sent.
+  on('session.load', async ($, e, next) => {
+    const result = await next(e)
+    if (result.id === undefined) return result
+    for (const entry of s.inflight) entry.controller.abort()
+    s.inflight = []
+    s.turns.pending?.cancel()
+    s.turns = { seq: s.turns.seq + 1, hasEngineProposed: false }
+    s.context = s.reply = s.shown = s.proposed = s.improved = undefined
+    s.talk = ''
+    s.pending = []
+    s.guesses = []
+    return result
+  })
+
+  // A turn clears the empty box's suggestion; a new one comes after it. An
+  // agent's turn is not the person's.
   on('turn.start', ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
     s.context = undefined
     s.proposed = undefined
     s.turns.seq += 1
@@ -1081,13 +1207,16 @@ export const register: Register = (on, options) => {
   // A recalled history entry, a clear or a fill: whatever was drawn is gone.
   on('prompt.change', ($, e, next) => {
     s.shown = undefined
+    if (e.text !== '') s.boxText = e.text
     cutStale(s, e.text)
     return next(e)
   })
 
   on('prompt.edit', async ($, e, next) => {
     const box = await next(e)
+    if (box.text !== '') s.boxText = box.text
     if (!s.isEnabled || !s.isInteractive) return box
+    s.keySeq += 1
     // The typings leave open whether a terminal keeps paint past an edit: clear
     // it, so a ghost drawn between keys never stays beside this answer's.
     if (s.hasPaint) {
@@ -1102,7 +1231,7 @@ export const register: Register = (on, options) => {
 
     if (was !== undefined) {
       // A move that left the text and the cursor where they were.
-      if (isAtEnd && box.text === was.draft) return paint(s, box, was.rest, was)
+      if (isAtEnd && box.text === was.draft) return paint(s, box, was.rest)
       if (!isAtEnd) {
         log(s, { event: 'cleared', draft: was.draft, suggestion: was.rest, now: box.text, why: 'cursor moved' })
         note(s, `${tail(box.text)}: cleared ${JSON.stringify(was.rest)}, cursor left the end`)
@@ -1112,7 +1241,7 @@ export const register: Register = (on, options) => {
         const typed = box.text.slice(was.draft.length)
         if (was.rest.startsWith(typed) && was.rest.length > typed.length) {
           s.stats.charsTypedThrough += typed.length
-          return paint(s, box, was.rest.slice(typed.length), was)
+          return paint(s, box, was.rest.slice(typed.length))
         }
       }
       if (!was.rest.startsWith(box.text.slice(was.draft.length))) {
@@ -1125,22 +1254,17 @@ export const register: Register = (on, options) => {
     const isTyping = (e.inputText !== '' && e.end === e.start && !e.inputText.includes('\n') && e.inputText.length <= MAX_PASTE)
       || (e.inputText === '' && e.end > e.start)
     if (!isAtEnd || !isTyping || s.isOverLimit || !isAskable(box.text)) return box
-    const hit = fromHistory(s.history.prompts, box.text)
-    if (hit !== undefined) {
-      log(s, { event: 'history', draft: box.text, suggestion: hit })
-      sawSuggestion(s, { kind: 'draft', draft: box.text, rest: hit })
-      // Long enough to trust: drawn with this key's answer, no model call.
-      if (box.text.trim().length >= HISTORY_SURE) return paint(s, box, hit)
-      // Short: drawn between keys, where the model's reply can replace it.
-      s.shown = { draft: box.text, rest: hit, canReplace: true }
-      $.clock.after(0, () => {
-        void $.prompt.paint({ text: box.text, decorations: [ghostOf(box.text.length, hit)] }).then(r => {
-          if (r.isPainted) s.hasPaint = true
-        })
-      })
+    // From memory, or the newest reply while it still fits: drawn with this
+    // key's own answer, and no model call.
+    const left = replyFor(s, box.text)
+    const found = choose(s, box.text, left, WHILE_TYPING)
+    if (found !== undefined) {
+      saw(s, box.text, found)
+      return paint(s, box, found.rest)
     }
-    // Answered at once; the reply is painted when it lands (land).
-    schedule($, s, box.text)
+    // Looked at again once keys pause: then less sure an ending will do, and
+    // the model may be asked.
+    schedule($, s)
     return box
   })
 }
