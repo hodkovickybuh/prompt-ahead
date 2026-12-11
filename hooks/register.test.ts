@@ -1,7 +1,7 @@
 import type { FsEntry, On, PromptEditInput, PromptEditResult, SessionMessage } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { hasSecret, hideSecrets, plainDashes, keepsAttachments, clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, isOff, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
+import { enough, whole, printOf, hasSecret, hideSecrets, plainDashes, keepsAttachments, clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, isOff, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
 
 const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
@@ -728,4 +728,44 @@ test('parse drops the model talking about a draft it cannot read', () => {
   expect(parse('I need to respond to their message that starts with "zxqv"', 'zxqv plonk ')).toBe(undefined)
   expect(parse('I need to analyze this message. The user has typed', 'so ')).toBe(undefined)
   expect(parse('need to respond to the customer', 'i ')).toBe('need to respond to the customer')
+})
+
+test('a suggestion ends where a thought does', () => {
+  const long = 'check the deploy and then look at the tests because some of them fail on ci.. after that merge it and tell me'
+  expect(whole(long)).toBe('check the deploy and then look at the tests because some of them fail on ci..')
+  expect(enough('check it. then merge')).toBe(undefined)
+  expect(whole('check it. then merge')).toBe('check it. then merge')
+  // Cut by the token limit: back to the last break, the dots kept, a comma not.
+  expect(whole('check the deploy and the tests.. just fucking go', true)).toBe('check the deploy and the tests..')
+  expect(whole('check the whole deploy, it has to', true)).toBe('check the whole deploy')
+  expect(whole('check the whole deploy and then we', true)).toBe('check the whole deploy')
+  expect(whole('one two three', true)).toBe('one two three')
+  expect(whole('check it out. then merge it.', true)).toBe('check it out. then merge it.')
+  expect(parsePartial(`${long} `, 'can you ')?.isFinal).toBe(true)
+})
+
+test('words typed already are not said again', () => {
+  expect(parse('we dont need any of that', 'no we dont need ')).toBe('any of that')
+  expect(parse('we dont need any of that', 'no we dont ne')).toBe('ed any of that')
+  expect(parse('fast fast', 'do it fast ')).toBe('fast fast')
+  // The draft said back, word by word as it arrives: never drawn.
+  const draft = 'can you make sure that '
+  for (const part of ['can you ', 'can you make sure ', 'can you make sure that ', "can you make sure that it's "]) expect(parsePartial(part, draft)).toBe(undefined)
+  expect(parsePartial("can you make sure that it's all working properly ", draft)?.rest).toBe("it's all working properly")
+  expect(parse('can you make sure that', draft)).toBe(undefined)
+})
+
+test('what ⌃G wrote is not learned as their way of typing, now or next session', async ($, on) => {
+  const store = new Map<string, unknown>()
+  const w = await begin($, on, { store, replies: ['Check the login bug now.', 'NONE', 'NONE'] })
+  w.setBox('chek login bug')
+  await improveKey($, w)
+  expect(w.box()).toBe('Check the login bug now.')
+  await send($, w.box())
+  await w.clock.settle()
+  expect(store.get('rewrites')).toEqual([printOf('Check the login bug now.')])
+  const lines = ['Check the login bug now.', 'chek the other bug'].map(display => JSON.stringify({ display })).join('\n')
+  expect(readHistory(lines, [printOf('Check the login bug now.')]).prompts).toEqual(['chek the other bug'])
+  w.setBox('')
+  expect(ghostOf(await edit($, type('Check the login', ' ')))).toBe(undefined)
 })

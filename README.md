@@ -43,7 +43,7 @@ Both kinds of suggestion share one system prompt and one prompt cache (your past
 
 ## How the suggestions are tuned
 
-A suggestion is the rest of your message, about 13 words, not only the next phrase. Type along to keep it, or take all of it with Tab and edit the end.
+A suggestion is the rest of your message, about 13 words, not only the next phrase. It stops at the first sentence end after 15 words, and one that runs into the length limit goes back to its last break, so it never ends mid-thought. Type along to keep it, or take all of it with Tab and edit the end.
 
 Compared on 120 drafts cut from real Claude Code messages:
 
@@ -54,7 +54,9 @@ Compared on 120 drafts cut from real Claude Code messages:
 
 So the longer ones cost nothing in the words you type next, and one Tab can save a whole sentence. The far end of a long one is often not what you had in mind: about 1 in 20 is right to the last word.
 
-Bigger models did not guess better: on 240 drafts Haiku 4.5 had 24 exactly right, Sonnet 5.5 22 and Haiku 5.5 19, and Haiku 4.5 answered about twice as fast. Version 0.6 tried a local memory that showed only short endings it was sure of: better on paper, worse to use.
+Bigger models did not guess better: on 240 drafts Haiku 4.5 had 24 exactly right, Sonnet 5.5 22 and Haiku 5.5 19, and Haiku 4.5 answered about twice as fast. **Does it sound like you?** On 393 real drafts of one person, suggestions had about the same length (14.7 words against 12.3 typed), dots, small letters, swearing and typos as the real endings, and a judge model shown both picked the real one 41% of the time, no better than a coin. What ⌃G writes is left out of the examples, so its polished English does not become your style.
+
+Version 0.6 tried a local memory that showed only short endings it was sure of: better on paper, worse to use.
 
 ### The empty box after a reply
 
@@ -62,11 +64,11 @@ On about 300 real turns, the guessed next message was right about 1 time in 6 wh
 
 ## Privacy
 
-Everything goes to Anthropic through Claude Code's own client and login, as your prompts already do: your last 260 typed prompts (any that look like a key or token are left out), the last 8 messages of the session and the end of the last reply. Drafts that look like they hold a key are not sent, and keys in the conversation are hidden first: this catches known key formats and long random runs, not every possible secret. `/suggest` sends the whole conversation, as a normal turn does. The debug log (off by default) writes your drafts to `~/.claude/prompt-ahead-debug/` in plain text.
+Everything goes to Anthropic through Claude Code's own client and login, as your prompts already do: your last 260 typed prompts (any that look like a key or token are left out), the last 8 messages of the session and the end of the last reply. Drafts that look like they hold a key are not sent, and keys in the conversation are hidden first: this catches known key formats and long random runs, not every possible secret. `/suggest` sends the whole conversation, as a normal turn does. To know your ⌃G rewrites again, the mod keeps a number made from each, never the text. The debug log (off by default) writes your drafts to `~/.claude/prompt-ahead-debug/` in plain text.
 
 ## Requirements
 
-- A Claude Code build with mods (hooks modules, an early access API that can change between releases). Checked with `claude plugin validate` and `claude plugin test` (63 tests) on 2.1.341.
+- A Claude Code build with mods (hooks modules, an early access API that can change between releases). Checked with `claude plugin validate` and `claude plugin test` (66 tests) on 2.1.341.
 
 ## Settings
 
@@ -135,3 +137,18 @@ The loop:
 4. Compare the two versions on the same numbers: first word right, whole right, Tab per shown.
 
 After an edit, check the mod with `claude plugin validate .` and `claude plugin test .` from this folder.
+
+## Hall of fame
+
+<p align="center">
+  <img src="assets/andreas.jpg" width="420" alt="Andreas Sonnleitner in a purple harlequin doublet and a white ruff, riding a wave of cotton candy through space">
+</p>
+
+<p align="center">
+  <b>Andreas Sonnleitner</b><br>
+  <i>King of the Cotton Candy Cosmos, First of His Ruff, Lord of the Tab Key</i>
+</p>
+
+This plugin was created with the help of Andreas Sonnleitner. Because of him we could create this masterpiece. Every time you press Tab and the rest of your sentence appears, bow slightly.
+
+He is alive and well. The monument is just early.

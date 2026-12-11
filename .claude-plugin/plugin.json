@@ -1,6 +1,6 @@
 {
   "name": "prompt-ahead",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Suggests the rest of what you type (Haiku, dim text, Tab takes it), your answer when Claude asks you something, and rewrites the draft into a better prompt on ⌃G.",
   "userConfig": {
     "enabled": {

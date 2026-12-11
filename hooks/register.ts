@@ -307,7 +307,22 @@ export const isReusable = (text: string) =>
   text !== '' && !/^[/<!]/.test(text) && !text.includes('\n') && !/\[(Pasted|Image)/.test(text) && !SECRET.test(text)
 
 // Prompts typed by hand, newest first and each once, and the style block.
-export function readHistory(raw: string): History {
+// What ⌃G wrote and they sent is not how they type: it teaches no style and
+// fills no draft. Known by a number made of the text, so no text is stored.
+const REWRITES = 'rewrites'
+const REWRITES_KEPT = 500
+export function printOf(text: string): number {
+  let print = 5381
+  for (const char of text.trim().toLowerCase()) print = ((print * 33) ^ (char.codePointAt(0) ?? 0)) >>> 0
+  return print
+}
+async function loadRewrites($: EngineInterface): Promise<number[]> {
+  const held = await $.store.get(REWRITES)
+  return Array.isArray(held) ? held.filter(print => typeof print === 'number') : []
+}
+
+export function readHistory(raw: string, rewrites: readonly number[] = []): History {
+  const notTheirs = new Set(rewrites)
   const typed: string[] = []
   for (const line of raw.split('\n')) {
     let display: unknown
@@ -318,7 +333,7 @@ export function readHistory(raw: string): History {
     }
     if (typeof display !== 'string') continue
     const text = display.trim()
-    if (!isReusable(text)) continue
+    if (!isReusable(text) || notTheirs.has(printOf(text))) continue
     typed.push(text)
   }
   const seen = new Set<string>()
@@ -339,7 +354,7 @@ export function fromHistory(prompts: readonly string[], draft: string): string |
   if (draft.trim().length < HISTORY_MIN) return undefined
   const lower = draft.toLowerCase()
   const hit = prompts.find(text => text.length > draft.length && text.toLowerCase().startsWith(lower))
-  return hit === undefined ? undefined : cutLong(hit.slice(draft.length))
+  return hit === undefined ? undefined : whole(hit.slice(draft.length))
 }
 
 function cutLong(text: string): string {
@@ -347,6 +362,29 @@ function cutLong(text: string): string {
   const cut = text.slice(0, MAX_SUGGESTION)
   const at = cut.lastIndexOf(' ')
   return at > 0 ? cut.slice(0, at) : cut
+}
+
+// Where a long suggestion has said enough: the first sentence end from
+// ENOUGH_WORDS on. Undefined while it has not come to one.
+const ENOUGH_WORDS = 15
+export function enough(text: string): string | undefined {
+  let words = 0
+  for (const word of text.matchAll(/\S+/g)) {
+    words += 1
+    if (words >= ENOUGH_WORDS && /[.?!]$/.test(word[0])) return text.slice(0, word.index + word[0].length)
+  }
+  return undefined
+}
+
+// The suggestion as shown: whole thoughts. One that ran into a limit (7% of
+// 400 real drafts) goes back to its last break, never ending on "and then we".
+const BREAK = /[.?!,]+(?=\s)|\s(?=(?:and|but|so|or|like|because)\s)/g
+export function whole(text: string, isCut = false): string {
+  const said = enough(text) ?? text
+  const kept = cutLong(said)
+  if (kept === said && (!isCut || said !== text || /[.?!]$/.test(kept))) return kept
+  const at = [...kept.matchAll(BREAK)].filter(match => kept.slice(0, match.index).trim().split(/\s+/).length >= MIN_EARLY_WORDS).pop()
+  return at === undefined ? kept : kept.slice(0, at.index + (at[0].trim() === ',' ? 0 : at[0].trimEnd().length))
 }
 
 // The model talking about the task instead of doing it ("I cannot complete
@@ -363,24 +401,40 @@ const MIN_EARLY_WORDS = 4
 // A reply still streaming in: its whole words so far, final once its line ended.
 export function parsePartial(raw: string, draft: string): { rest: string; isFinal: boolean } | undefined {
   const isFinal = /\S[^\n]*\n/.test(raw)
-  const rest = parseWhole(isFinal ? raw : raw.replace(/\S+$/, ''), draft)
+  const rest = parseWhole(isFinal ? raw : raw.replace(/\S+$/, ''), draft, !isFinal)
   if (rest === undefined) return undefined
-  return isFinal || rest.trim().split(/\s+/).length >= MIN_EARLY_WORDS ? { rest: cutLong(rest.trimEnd()), isFinal } : undefined
+  // Enough said: the rest of the reply need not be read or paid for.
+  if (isFinal || enough(rest) !== undefined) return { rest: whole(rest.trimEnd()), isFinal: true }
+  return rest.trim().split(/\s+/).length >= MIN_EARLY_WORDS ? { rest: cutLong(rest.trimEnd()), isFinal } : undefined
 }
 
-export function parse(raw: string, draft: string): string | undefined {
+export function parse(raw: string, draft: string, isCut = false): string | undefined {
   const rest = parseWhole(raw, draft)
-  return rest === undefined ? undefined : cutLong(rest)
+  return rest === undefined ? undefined : whole(rest, isCut)
 }
 
-function parseWhole(raw: string, draft: string): string | undefined {
+// "we dont need " answered with "we dont need any of that": the part they
+// typed already goes. One word said twice ("fast fast") is how people write.
+// Still arriving (`isPartial`), "we dont" is the start of that, not a suggestion.
+function afterEcho(text: string, base: string, isPartial: boolean): string {
+  const typed = base.trim().toLowerCase().split(/\s+/)
+  const said = text.trimEnd().toLowerCase()
+  for (let count = Math.min(60, typed.length); count >= 2; count--) {
+    const echo = typed.slice(-count).join(' ')
+    if (said.startsWith(`${echo} `)) return text.slice(echo.length + 1)
+    if (said === echo || (isPartial && echo.startsWith(said))) return ''
+  }
+  return text
+}
+
+function parseWhole(raw: string, draft: string, isPartial = false): string | undefined {
   let text = (raw.replace(/\r/g, '').split('\n').find(line => line.trim() !== '') ?? '').replace(/\s+$/, '')
   if (/^["'`].*["'`]$/.test(text.trim())) text = text.trim().slice(1, -1)
   if (text.trim() === '' || /^none\W*$/i.test(text.trim())) return undefined
   const { base, fragment } = split(draft)
   // The reply starts a word: drop an echo of the draft and any space before it.
   if (base !== '' && text.startsWith(base)) text = text.slice(base.length)
-  text = text.replace(/^\s+/, '')
+  text = afterEcho(text.replace(/^\s+/, ''), base, isPartial)
   // It must start with the letters being typed, else it guessed another word.
   if (!text.toLowerCase().startsWith(fragment.toLowerCase())) return undefined
   const rest = text.slice(fragment.length)
@@ -532,7 +586,7 @@ async function loadHistory($: EngineInterface, s: State): Promise<void> {
     if (!(await $.fs.exists(path))) return
     const { size } = await $.fs.stat(path)
     const raw = await $.fs.read(path, { offset: Math.max(0, size - HISTORY_BYTES), length: HISTORY_BYTES })
-    s.history = readHistory(raw)
+    s.history = readHistory(raw, await loadRewrites($).catch(() => []))
   } catch {
     // No history: suggestions still come, in a plainer voice.
   }
@@ -746,7 +800,7 @@ async function ask($: EngineInterface, s: State, draft: string, controller: Abor
     const reply = await complete($, s, messagePart(draft), controller.signal, SYSTEM, MAX_TOKENS, shared, async text => {
       // Their letters since rule it out already: stop, and ask for the box as
       // it stands now instead of hearing the rest.
-      const heard = parseWhole(text.replace(/\S+$/, ''), draft)
+      const heard = parseWhole(text.replace(/\S+$/, ''), draft, true)
       if (heard !== undefined) {
         const now = (await $.prompt.read()).text
         if (isOff(heard, now.startsWith(draft) ? now.slice(draft.length) : '')) return true
@@ -764,7 +818,7 @@ async function ask($: EngineInterface, s: State, draft: string, controller: Abor
     if (reply.isAnswered) {
       s.failStreak = 0
       s.stats.answerMs = [...s.stats.answerMs, ms].slice(-ANSWERS_KEPT)
-      const rest = parse(reply.text, draft)
+      const rest = parse(reply.text, draft, 'usage' in reply && reply.usage.output_tokens >= MAX_TOKENS)
       log(s, { event: 'ask', context: contextId, model: s.model, draft, reply: reply.text, suggestion: rest ?? null, ms, cache: cacheOf(reply) })
       if (rest === undefined) {
         s.stats.silent += 1
@@ -1090,7 +1144,10 @@ export const register: Register = (on, options) => {
     if (isTheirs && e.command === undefined && e.text.trim() !== '') {
       judgeSent(s, e.text)
       const text = e.text.trim()
-      if (isReusable(text)) s.history.prompts = [text, ...s.history.prompts.filter(p => p.toLowerCase() !== text.toLowerCase())]
+      if (s.improved !== undefined && text === s.improved.improved.trim()) {
+        const print = printOf(text)
+        loadRewrites($).then(held => $.store.set(REWRITES, [...held, print].slice(-REWRITES_KEPT))).catch(error => $.ui.log(`prompt-ahead: ${String(error)}`))
+      } else if (isReusable(text)) s.history.prompts = [text, ...s.history.prompts.filter(p => p.toLowerCase() !== text.toLowerCase())]
     }
     return next(e)
   })
