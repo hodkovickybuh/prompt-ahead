@@ -5,7 +5,7 @@ import { enough, whole, printOf, hasSecret, hideSecrets, plainDashes, keepsAttac
 
 const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
-type World = { onStore?: (store: Map<string, unknown>, versions: Map<string, number>) => void; gate?: Promise<void>; env?: Record<string, string>; outputTokens?: number; refusePaint?: boolean; refuseFill?: () => boolean; history?: string[]; replies?: string[]; rows?: SessionMessage[]; store?: Map<string, unknown>; fork?: string; isForkEmpty?: boolean; rateLimits?: { kind: string; percentUsed: number }[] }
+type World = { onStore?: (store: Map<string, unknown>, versions: Map<string, number>) => void; gate?: Promise<void>; env?: Record<string, string>; outputTokens?: number; refusePaint?: boolean; refuseFill?: () => boolean; history?: string[]; replies?: string[]; rows?: SessionMessage[]; store?: Map<string, unknown>; fork?: string; isForkEmpty?: boolean; rateLimits?: { kind: string; percentUsed: number }[]; stall?: string }
 
 const row = (role: 'user' | 'assistant', text: string): SessionMessage => ({ role, text, toolUses: [] })
 
@@ -61,6 +61,7 @@ async function begin($: Engine, on: On, world: World = {}) {
   on('model.complete', async ($, e) => {
     calls.push({ model: e.model, prompt: e.prompt, maxTokens: e.maxTokens, timeoutMs: e.timeoutMs, ...(e.system !== undefined && { system: e.system }) })
     const reply = world.replies?.[calls.length - 1] ?? 'NONE'
+    if (e.model === world.stall) await new Promise(() => undefined)
     await world.gate
     if (reply === 'refused')
       return { value: { isAnswered: false, reason: 'api-error', status: 404, error: 'model_not_found', usage } }
@@ -562,6 +563,19 @@ test('⌃G strips em and en dashes, and sends no empty draft or key', async ($, 
   w.setBox('ship it then check prices')
   await improveKey($, w)
   expect(w.box()).toBe('Ship it, then check prices, all of them.')
+})
+
+test('⌃G: a stalled model is raced by Haiku after 4 s, and a second press says it is busy', { options: { improveModel: 'claude-sonnet-5-5' } }, async ($, on) => {
+  const w = await begin($, on, { replies: ['never', 'Fix the login bug.'], stall: 'claude-sonnet-5-5' })
+  w.setBox('fix login bug')
+  await improveKey($, w)
+  expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-5'])
+  await improveKey($, w)
+  expect(w.toasts.some(t => t.includes('still improving'))).toBe(true)
+  await w.clock.advance(4000)
+  await w.clock.settle()
+  expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-5', 'claude-haiku-4-5'])
+  expect(w.box()).toBe('Fix the login bug.')
 })
 
 test('isAskable skips shell lines, mentions, paths, links and long tokens', () => {

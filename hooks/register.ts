@@ -63,7 +63,10 @@ export const plainDashes = (text: string) => text
   .replace(/(\d)[ \t]*[\u2013\u2014][ \t]*(?=\d)/g, '$1-')
   .replace(/^([ \t]*)[\u2013\u2014][ \t]*/gm, '$1- ')
   .replace(/[ \t]*[\u2013\u2014][ \t]*/g, ', ')
-const IMPROVE_TIMEOUT_MS = 30_000
+const IMPROVE_TIMEOUT_MS = 20_000
+// Sonnet 5.5 answers ⌃G in about 1.5 s but now and then stalls for 7 to 30 s
+// (debug log, 2026-12-11 to 12-15). Past this, Haiku 4.5 races it.
+const IMPROVE_HEDGE_MS = 4000
 export const DEFAULT_MODEL = 'claude-haiku-4-5'
 const DEFAULT_FALLBACK = 'claude-haiku-5-5'
 
@@ -941,10 +944,37 @@ async function suggestAfterTurn($: EngineInterface, s: State, seq: number): Prom
   await propose($, s, text, 'after a turn', ms)
 }
 
+// The chosen model, raced by the fast one once it fails or is slow. The first
+// answer wins and the other call is cancelled; with both failed, the last.
+async function rewrite($: EngineInterface, model: string, request: { system: string; prompt: string; maxTokens: number; timeoutMs: number }): Promise<ModelCompleteResult> {
+  const controllers: AbortController[] = []
+  const send = (name: string) => {
+    const controller = new AbortController()
+    controllers.push(controller)
+    return $.model.complete({ model: name, ...request }, { signal: controller.signal })
+  }
+  const first = send(model)
+  if (model === DEFAULT_IMPROVE_MODEL) return first
+  const early = await Promise.race([first.catch(() => undefined), new Promise<undefined>(resolve => $.clock.after(IMPROVE_HEDGE_MS, () => resolve(undefined)))])
+  if (early?.isAnswered) return early
+  const racers = [...(early === undefined ? [first] : []), send(DEFAULT_IMPROVE_MODEL)]
+  try {
+    return await new Promise<ModelCompleteResult>((resolve, reject) => {
+      let left = racers.length
+      for (const racer of racers) racer.then(
+        reply => { if (reply.isAnswered || --left === 0) resolve(reply) },
+        error => { if (--left === 0) reject(error) },
+      )
+    })
+  } finally {
+    for (const controller of controllers) controller.abort()
+  }
+}
+
 // ⌃G: rewrites the draft into a better prompt, in place. Pressed again on the
 // text it wrote, it puts the draft back.
 async function improve($: EngineInterface, s: State): Promise<void> {
-  if (s.isImproving) return
+  if (s.isImproving) return void $.ui.toast('prompt-ahead: still improving, the rewrite lands in the box when it is ready')
   const box = await $.prompt.read()
   if (s.improved !== undefined && box.text === s.improved.improved) {
     const { isFilled } = await $.prompt.fill({ text: s.improved.original })
@@ -963,11 +993,7 @@ async function improve($: EngineInterface, s: State): Promise<void> {
     const prompt = [...contextParts(context), `<draft>\n${draft}\n</draft>`].join('\n\n')
     const startedAt = await $.clock.now()
     const request = { system: IMPROVE_SYSTEM, prompt, maxTokens: IMPROVE_MAX_TOKENS, timeoutMs: IMPROVE_TIMEOUT_MS }
-    let reply = await $.model.complete({ model: s.improveModel, ...request })
-    // A model this account may not use right now: the fast one instead.
-    if (!reply.isAnswered && reply.reason === 'api-error' && s.improveModel !== DEFAULT_IMPROVE_MODEL) {
-      reply = await $.model.complete({ model: DEFAULT_IMPROVE_MODEL, ...request })
-    }
+    const reply = await rewrite($, s.improveModel, request)
     const ms = (await $.clock.now()) - startedAt
     if (!reply.isAnswered) {
       const why = reply.reason === 'api-error' ? `${reply.error} ${reply.status ?? ''}`.trim() : reply.reason

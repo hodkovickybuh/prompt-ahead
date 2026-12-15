@@ -68,7 +68,7 @@ Everything goes to Anthropic through Claude Code's own client and login, as your
 
 ## Requirements
 
-- A Claude Code build with mods (hooks modules, an early access API that can change between releases). Checked with `claude plugin validate` and `claude plugin test` (66 tests) on 2.1.341.
+- A Claude Code build with mods (hooks modules, an early access API that can change between releases). Checked with `claude plugin validate` and `claude plugin test` (67 tests) on 2.1.341.
 
 ## Settings
 
