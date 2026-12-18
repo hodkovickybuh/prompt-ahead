@@ -1,7 +1,7 @@
 {
   "name": "prompt-ahead",
-  "version": "0.8.2",
-  "description": "Suggests the rest of what you type (Haiku, dim text, Tab takes it), your answer when Claude asks you something, and rewrites the draft into a better prompt on ⌃G.",
+  "version": "0.9.0",
+  "description": "Suggests the rest of what you type (Haiku, dim text, Tab takes it), your answer when Claude asks you something, and on ⌃G turns the draft into a complete prompt: what you left open finished, what the task needs added.",
   "userConfig": {
     "enabled": {
       "type": "boolean",
@@ -27,6 +27,12 @@
       "description": "Used for the rest of the session once the model above is refused, as when it is retired. Empty: none.",
       "default": "claude-haiku-5-5"
     },
+    "callsPerMinute": {
+      "type": "number",
+      "title": "Calls per minute",
+      "description": "How many suggestion calls a minute once the first 30 are spent (6 to 90). Bursts of a hundred a minute were followed by minutes in which the account answered nothing. Lower it if /ahead shows unanswered calls, raise it if suggestions feel sparse.",
+      "default": 40
+    },
     "debug": {
       "type": "boolean",
       "title": "Debug log",
@@ -36,7 +42,7 @@
     "improveModel": {
       "type": "string",
       "title": "Prompt improver model",
-      "description": "Model for ⌃G. Falls back to claude-haiku-4-5 when refused. claude-sonnet-5-5 writes better and takes longer.",
+      "description": "Model for ⌃G. claude-sonnet-5-5 finishes and completes the prompt in about 3 s; Haiku 4.5 is quicker and mostly tidies. Haiku 4.5 steps in when the model is refused or has not begun after 3 s.",
       "default": "claude-haiku-4-5"
     }
   }

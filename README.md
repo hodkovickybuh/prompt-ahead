@@ -4,9 +4,9 @@ A Claude Code mod that writes ahead of you:
 
 - **While you type:** the rest of your message shows as dim text after the cursor. **Tab** takes it. Typing the same letters keeps it, anything else clears it.
 - **After a reply that asks you something** ("Ship it?", "Want me to open the PR?", "Say 2 for the next one"): your likely answer waits in the empty box. **Tab** takes it, `/suggest` asks for one any time.
-- **⌃G improves your prompt:** the draft is rewritten in place into a clearer prompt, keeping every name, path and number. **⌃G again** gives your draft back.
+- **⌃G improves your prompt:** the draft becomes, in place, the prompt that gets you what you want. Every name, path and number is kept, what you left open ("it", "that page", a thought that trails off) is finished from the conversation, and what the task needs is added: what to check first, what must stay as it is, what done looks like. A one-line command stays one line. **⌃G again** gives your draft back.
 
-Suggestions are written in your own voice: each call shows the model the last 260 prompts you typed (from `~/.claude/history.jsonl`). A draft that starts like something you sent before is filled at once from that history, with no model call.
+Suggestions are written in your own voice: each call shows the model the last 260 prompts you typed (from `~/.claude/history.jsonl`). Words you have sent before at the same place (twice or more, or one prompt you are plainly typing again) are filled at once from that history, with no wait.
 
 ## Install
 
@@ -35,11 +35,13 @@ Start a new session and run `/ahead`. If the command is unknown, the mod did not
 
 ## Speed and cost
 
-Measured in a live session (Claude Code 2.1.341, Haiku 4.5): a suggestion shows 0.5 to 1.3 s after a word, often while you type on (median answer 0.7 s), and at once when it comes from your history. The next-prompt suggestion after a reply takes about 0.7 s, ⌃G 1 to 3 s with Sonnet, less with Haiku.
+Measured in a live session (Claude Code 2.1.341, Haiku 4.5): a suggestion shows 0.5 to 1.3 s after a word, often while you type on (median answer 0.7 s), and at once when it comes from your history. The next-prompt suggestion after a reply takes about 0.7 s, ⌃G takes about 3 s on a real draft with Sonnet 5.5 (it starts writing in under a second, and the status line counts the words as they come) and about 1.5 s with Haiku 4.5.
 
-Calls go only where a reply can be used: right after a space (the reply covers the whole next word), or once you pause for 120 ms mid-word, never while a call on its way can still answer the word you are typing. Replies stream in and are drawn as whole words arrive, and a reply your next letters rule out is dropped at its first wrong word.
+Calls go only where a reply can be used: right after a space (the reply covers the whole next word), or once you pause for 120 ms mid-word, never while a call on its way can still answer the word you are typing. Replies stream in and are drawn as whole words arrive, from the second word on, and a reply your next letters rule out is dropped at its first wrong word.
 
-Both kinds of suggestion share one system prompt and one prompt cache (your past prompts, then the conversation). The call after each reply writes the conversation into the cache; every call while you type then pays in full for only its draft, about 15 to 40 tokens. Typing steadily costs roughly one call per word. On a subscription this counts toward your usage limits; with an API key it is billed. Turn "Suggest while typing" off in `/config` to stop it.
+Calls are rationed and never cancelled. 30 may go at once, then 40 a minute ("Calls per minute" in `/config`), and the last 8 are kept for a pause in your typing, which is when a suggestion gets read. A call that gets no answer in 3 s makes the mod wait 20 s before the next one, then twice as long each time up to 160 s, with a single call out at a time until the API answers again. `/ahead` shows the budget and any wait. The reason is in a log of real use (one account, eight days): until 0.9 the mod sent up to 137 calls a minute and cancelled 85 in 100 of them, and 7 of the 16 times the account stopped answering for 10 to 20 minutes, the main conversation included, began right after such a burst. That is a pattern, not a proven cause, so the mod now does neither.
+
+Both kinds of suggestion share one system prompt and one prompt cache (your past prompts, then the conversation). The call after each reply writes the conversation into the cache; every call while you type then pays in full for only its draft, about 15 to 40 tokens. Typing steadily costs up to one call per word, and 40 a minute at most once the first 30 are spent. On a subscription this counts toward your usage limits; with an API key it is billed. Turn "Suggest while typing" off in `/config` to stop it.
 
 ## How the suggestions are tuned
 
@@ -64,7 +66,7 @@ On about 300 real turns, the guessed next message was right about 1 time in 6 wh
 
 ## Privacy
 
-Everything goes to Anthropic through Claude Code's own client and login, as your prompts already do: your last 260 typed prompts (any that look like a key or token are left out), the last 8 messages of the session and the end of the last reply. Drafts that look like they hold a key are not sent, and keys in the conversation are hidden first: this catches known key formats and long random runs, not every possible secret. `/suggest` sends the whole conversation, as a normal turn does. To know your ⌃G rewrites again, the mod keeps a number made from each, never the text. The debug log (off by default) writes your drafts to `~/.claude/prompt-ahead-debug/` in plain text.
+Everything goes to Anthropic through Claude Code's own client and login, as your prompts already do: your last 260 typed prompts (any that look like a key or token are left out), the last 8 messages of the session and the end of the last reply (⌃G reads further back: the last 12 messages and the last 6,000 characters of the reply). Drafts that look like they hold a key are not sent, and keys in the conversation are hidden first: this catches known key formats and long random runs, not every possible secret. `/suggest` sends the whole conversation, as a normal turn does. To know your ⌃G rewrites again, the mod keeps a number made from each, never the text. The debug log (off by default) writes your drafts to `~/.claude/prompt-ahead-debug/` in plain text.
 
 ## Requirements
 
@@ -80,7 +82,8 @@ Everything goes to Anthropic through Claude Code's own client and login, as your
 | Suggest in the empty box after a turn | on | Off: the mod proposes nothing after a turn. `/suggest` still works. |
 | Model | `claude-haiku-4-5` | Model for the while-you-type suggestions. |
 | Fallback model | `claude-haiku-5-5` | Used for the rest of the session once the model above is refused. |
-| Prompt improver model | `claude-haiku-4-5` | Model for ⌃G. Falls back to Haiku 4.5 when refused; `claude-sonnet-5-5` writes better, slower. |
+| Calls per minute | 40 | Suggestion calls a minute once the first 30 are spent (6 to 90). Lower it if `/ahead` shows unanswered calls, raise it if suggestions feel sparse. |
+| Prompt improver model | `claude-haiku-4-5` | Model for ⌃G. `claude-sonnet-5-5` finishes and completes the prompt, in about 3 s; Haiku 4.5 is quicker and mostly tidies. Haiku 4.5 steps in when the model is refused or has not begun after 3 s. |
 | Debug log | off | Writes the log described below. |
 
 **Claude Code's own suggestions.** If they are on, you have two sources for the empty box. The mod starts its own right after each turn and drops it when Claude Code's arrives first, so you pay for both. Pick one:
@@ -105,7 +108,8 @@ Each session writes one file, `~/.claude/prompt-ahead-debug/<start time>-<random
 | --- | --- | --- |
 | `start` | `model`, `draftSystem`, `emptyBoxTask` | The prompts this session runs with. Split your logs on these to compare prompt versions. |
 | `context` | `id`, `earlier`, `reply` | What the model gets besides the draft: your last 8 messages (300 characters each) and the last 1,200 characters of the last reply. |
-| `ask` | `context`, `model`, `draft`, `ms`, then `reply` and `suggestion`, or `cut: true`, or `failed` | One model call. `suggestion: null` means the model said NONE or nothing usable. `cut` means you typed on and the call was cancelled. |
+| `ask` | `context`, `model`, `draft`, `ms`, then `reply` and `suggestion`, or `cut: true`, or `timeout: true`, or `failed` | One model call. `suggestion: null` means the model said NONE or nothing usable. `cut` means you typed on and its reply was dropped (the call itself is heard out, never cancelled). `timeout` means no answer came in 3 s. |
+| `hold` | `ms`, `why` | The mod waits this long before its next call: the API answered slowly, or not at all. |
 | `late` | `draft`, `suggestion` | The answer came after you typed on. It was never shown. |
 | `cleared` | `draft`, `suggestion`, `now`, `why` | A shown suggestion was removed: `typed something else` or `cursor moved`. |
 | `tab` | `kind` (`draft` or `empty`), `suggestion` | You took it with Tab. |

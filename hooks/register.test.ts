@@ -1,7 +1,7 @@
 import type { FsEntry, On, PromptEditInput, PromptEditResult, SessionMessage } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { enough, whole, printOf, hasSecret, hideSecrets, plainDashes, keepsAttachments, clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, isOff, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
+import { enough, whole, printOf, hasSecret, hideSecrets, plainDashes, keepsAttachments, isOnlyAttachments, refilled, clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, isOff, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
 
 const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
@@ -14,7 +14,7 @@ const OFTEN = Array.from({ length: 12 }, (_, i) => ['please run the tests now', 
 
 async function begin($: Engine, on: On, world: World = {}) {
   const clock = mock.clock(on)
-  const calls: { model: string; prompt: string; system?: string; maxTokens?: number; timeoutMs?: number }[] = []
+  const calls: { model: string; prompt: string; system?: string; maxTokens?: number; timeoutMs?: number; effort?: unknown }[] = []
   const toasts: string[] = []
   const forks: string[] = []
   const files = new Map<string, string>()
@@ -59,12 +59,17 @@ async function begin($: Engine, on: On, world: World = {}) {
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('session.messages', () => ({ value: world.rows ?? [] }))
   on('model.complete', async ($, e) => {
-    calls.push({ model: e.model, prompt: e.prompt, maxTokens: e.maxTokens, timeoutMs: e.timeoutMs, ...(e.system !== undefined && { system: e.system }) })
+    calls.push({ model: e.model, prompt: e.prompt, maxTokens: e.maxTokens, timeoutMs: e.timeoutMs, effort: e.effort, ...(e.system !== undefined && { system: e.system }) })
     const reply = world.replies?.[calls.length - 1] ?? 'NONE'
     if (e.model === world.stall) await new Promise(() => undefined)
     await world.gate
     if (reply === 'refused')
       return { value: { isAnswered: false, reason: 'api-error', status: 404, error: 'model_not_found', usage } }
+    // What the engine answers once a call's timeoutMs has passed.
+    if (reply === 'timeout') {
+      await clock.sleep(e.timeoutMs ?? 0)
+      return { value: { isAnswered: false, reason: 'aborted', usage } }
+    }
     return { value: { isAnswered: true, text: reply, usage: { ...usage, output_tokens: world.outputTokens ?? 1 } } }
   })
   // The editor: applies the splice, and the box reads back what it holds.
@@ -439,26 +444,60 @@ test('readHistory keeps typed prompts, newest first, once, and never a key', () 
   const raw = ['push it', '/ahead', 'is it really everything??', 'here FAKE_TOKEN_FOR_TESTS_0123456789abcdef', 'Push it', 'two\nlines', 'withthe typo']
     .map(display => JSON.stringify({ display })).join('\n')
   const h = readHistory(raw)
-  expect(h.prompts).toEqual(['withthe typo', 'Push it', 'is it really everything??'])
+  // Sent twice, listed twice: a repeat is a vote. One example of style.
+  expect(h.prompts).toEqual(['withthe typo', 'Push it', 'is it really everything??', 'push it'])
+  expect(h.style.match(/push it/gi)?.length).toBe(1)
   expect(h.style).toContain('- is it really everything??')
   expect(h.style).not.toContain('FAKE_TOKEN')
-  expect(fromHistory(h.prompts, 'is it r')).toBe('eally everything??')
+  expect(fromHistory(h.prompts, 'push i')).toBe('t')
   expect(fromHistory(h.prompts, 'is i')).toBe(undefined)
 })
 
-test('a long draft that starts like a past prompt is filled at once, with no call', async ($, on) => {
-  const w = await begin($, on, { history: ['ship it live on example.com please'] })
+test('fromHistory fills what past prompts agree on, never one old prompt from a few letters', () => {
+  // The fills nobody took: one prompt from some other conversation.
+  expect(fromHistory(['sorry wrong window.. carry on with the tests'], 'sorry')).toBe(undefined)
+  expect(fromHistory(['can you check similar pages like example.com'], 'can y')).toBe(undefined)
+  // Typed that far, it is that prompt again.
+  expect(fromHistory(['can you check similar pages like example.com'], 'can you check similar pag')).toBe('es like example.com')
+  // Word by word while two sends, and most of those left, agree.
+  const sends = ['merge it', 'merge it asap', 'merge it', 'merge the website affiliate', 'open pr and merge it please']
+  expect(fromHistory(sends, 'merge')).toBe(' it')
+  expect(fromHistory(sends, 'merge i')).toBe('t')
+  expect(fromHistory(sends, 'merge the')).toBe(undefined)
+  expect(fromHistory(['can you check it', 'can you merge it', 'can you add it', 'can you check it'], 'can y')).toBe('ou')
+})
+
+test('a prompt sent before is filled with the key itself, with no call', async ($, on) => {
+  const w = await begin($, on, { history: ['ship it live on example.com right now please', 'ship it live on example.com right now please'] })
   const r = await edit($, type('ship it live on', ' '))
-  expect(ghostOf(r)).toBe('example.com please')
+  expect(ghostOf(r)).toBe('example.com right now please')
   await w.clock.advance(0)
   await w.clock.settle()
   expect(w.calls.length).toBe(0)
 })
 
-test('a short history match shows at once and the model may replace it', async ($, on) => {
+test('one old prompt fills nothing from a few letters: the model is asked', async ($, on) => {
   const w = await begin($, on, { history: ['ship it now'], replies: ['ship it live'] })
   expect(await w.key(type('ship ', 'i'))).toBe('t live')
   expect(w.calls.length).toBe(1)
+})
+
+test('a short fill from history is drawn at once, and the longer reply of the model takes its place', async ($, on) => {
+  let answer = () => undefined as void
+  const gate = new Promise<void>(resolve => {
+    answer = resolve
+  })
+  const w = await begin($, on, { history: ['merge it', 'merge it', 'merge it asap'], replies: ['it and tell me when it is live'], gate })
+  const r = await edit($, type('merge', ' '))
+  // Not with the key's own answer: there the reply could not replace it.
+  expect(ghostOf(r)).toBe(undefined)
+  await w.clock.advance(0)
+  expect(w.painted()).toBe('it')
+  answer()
+  await w.clock.advance(300)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(1)
+  expect(w.painted()).toBe('it and tell me when it is live')
 })
 
 test('the past prompts lead every call, marked for the cache', async ($, on) => {
@@ -565,14 +604,17 @@ test('⌃G strips em and en dashes, and sends no empty draft or key', async ($, 
   expect(w.box()).toBe('Ship it, then check prices, all of them.')
 })
 
-test('⌃G: a stalled model is raced by Haiku after 4 s, and a second press says it is busy', { options: { improveModel: 'claude-sonnet-5-5' } }, async ($, on) => {
+test('⌃G: a model that has not begun after 3 s is raced by Haiku, and a second press says it is busy', { options: { improveModel: 'claude-sonnet-5-5' } }, async ($, on) => {
   const w = await begin($, on, { replies: ['never', 'Fix the login bug.'], stall: 'claude-sonnet-5-5' })
   w.setBox('fix login bug')
   await improveKey($, w)
   expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-5'])
   await improveKey($, w)
   expect(w.toasts.some(t => t.includes('still improving'))).toBe(true)
-  await w.clock.advance(4000)
+  await w.clock.advance(2900)
+  await w.clock.settle()
+  expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-5'])
+  await w.clock.advance(100)
   await w.clock.settle()
   expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-5', 'claude-haiku-4-5'])
   expect(w.box()).toBe('Fix the login bug.')
@@ -609,8 +651,9 @@ test('parse drops the model talking about the task', () => {
   expect(parse('cannot wait to ship it', 'i ')).toBe('cannot wait to ship it')
 })
 
-test('parsePartial draws whole words only, from a few on, and is final at the line end', () => {
-  expect(parsePartial('check the dep', 'can you ')).toBe(undefined)
+test('parsePartial draws whole words only, from two on, and is final at the line end', () => {
+  expect(parsePartial('check th', 'can you ')).toBe(undefined)
+  expect(parsePartial('check the dep', 'can you ')).toEqual({ rest: 'check the', isFinal: false })
   expect(parsePartial('check the deploy, then me', 'can you ')).toEqual({ rest: 'check the deploy, then', isFinal: false })
   expect(parsePartial('check it\nmore', 'can you ')).toEqual({ rest: 'check it', isFinal: true })
   expect(parsePartial('NONE', 'can you ')).toBe(undefined)
@@ -782,4 +825,111 @@ test('what ⌃G wrote is not learned as their way of typing, now or next session
   expect(readHistory(lines, [printOf('Check the login bug now.')]).prompts).toEqual(['chek the other bug'])
   w.setBox('')
   expect(ghostOf(await edit($, type('Check the login', ' ')))).toBe(undefined)
+})
+
+test('refilled: one call comes back every refill, up to the whole budget', () => {
+  expect(refilled({ left: 0, at: 1000 }, 4000, 1500)).toEqual({ left: 2, at: 4000 })
+  expect(refilled({ left: 29, at: 0 }, 60_000, 1500).left).toBe(30)
+  expect(refilled({ left: 5, at: 9000 }, 8000, 1500).left).toBe(5)
+})
+
+test('a burst of words spends the budget and no more, then a call goes as one comes back', async ($, on) => {
+  const w = await begin($, on)
+  let text = 'so'
+  // 60 words in 7.8 s. Unrationed: 60 calls. The budget is 30, and 5 come back meanwhile.
+  for (let i = 0; i < 60; i++) {
+    await edit($, type(text, ' '))
+    await w.clock.advance(130)
+    text += ` w${i}`
+  }
+  expect(w.calls.length).toBeGreaterThanOrEqual(30)
+  expect(w.calls.length).toBeLessThanOrEqual(36)
+  const spent = w.calls.length
+  await w.clock.advance(3000)
+  await w.clock.settle()
+  expect(w.calls.length).toBeLessThanOrEqual(spent + 2)
+})
+
+test('a typed space leaves the last calls for a pause in the typing', async ($, on) => {
+  const w = await begin($, on)
+  let text = 'so'
+  // Typed with no pause: each space asks at once, until 8 calls are left.
+  for (let i = 0; i < 30; i++) {
+    await edit($, type(text, ' '))
+    await w.clock.settle()
+    text += ` w${i}`
+  }
+  expect(w.calls.length).toBe(22)
+  // The typing pauses: now one of the reserve goes.
+  await w.clock.advance(150)
+  await w.clock.settle()
+  expect(w.calls.length).toBe(23)
+})
+
+test('calls that time out hold the next ones back, longer each time, one at a time, and say so once', async ($, on) => {
+  const w = await begin($, on, { replies: ['timeout', 'timeout', 'timeout'] })
+  await edit($, type('run the', ' '))
+  await w.clock.advance(1000)
+  await edit($, type('run the ', 'x'))
+  await edit($, type('run the x', ' '))
+  await w.clock.settle()
+  expect(w.calls.length).toBe(2)
+  // 3 s on the first gives up: nothing goes for 20 s. The second, sent with
+  // it, gives up a second later and counts as the same silence.
+  await w.clock.advance(3500)
+  await edit($, type('run the x ', 'y'))
+  await edit($, type('run the x y', ' '))
+  await w.clock.advance(10_000)
+  expect(w.calls.length).toBe(2)
+  expect(w.toasts.length).toBe(0)
+  // The 20 s over, one call goes to see. While it is out, typing sends no other.
+  await w.clock.advance(10_000)
+  expect(w.calls.length).toBe(3)
+  await edit($, type('run the x y ', 'z'))
+  await edit($, type('run the x y z', ' '))
+  await w.clock.advance(1000)
+  expect(w.calls.length).toBe(3)
+  // It gives up too: 40 s now, and a word about it, once.
+  await w.clock.advance(3000)
+  expect(w.toasts.filter(toast => toast.includes('not answering')).length).toBe(1)
+  await w.clock.advance(30_000)
+  expect(w.calls.length).toBe(3)
+  // 40 s on the next one is answered: suggestions are back with the next key.
+  await w.clock.advance(15_000)
+  expect(w.calls.length).toBe(4)
+  await w.key(type('run the x y z ', 'a'))
+  await w.key(type('run the x y z a', ' '))
+  expect(w.calls.length).toBeGreaterThan(4)
+  expect(w.toasts.filter(toast => toast.includes('not answering')).length).toBe(1)
+})
+
+test('⌃G leaves a draft that is only a paste, and asks nothing', async ($, on) => {
+  const w = await begin($, on, { replies: ['Read the pasted text.'] })
+  w.setBox('[Pasted text #2 +6 lines]')
+  await improveKey($, w)
+  expect(w.calls.length).toBe(0)
+  expect(w.box()).toBe('[Pasted text #2 +6 lines]')
+  expect(w.toasts.some(t => t.includes('nothing to improve'))).toBe(true)
+  expect(isOnlyAttachments('[Image #2] [Pasted text #1 +6 lines]')).toBe(true)
+  expect(isOnlyAttachments('[Image #2] fix this')).toBe(false)
+})
+
+test('⌃G reads more of the conversation than the calls while typing', async ($, on) => {
+  const long = 'x'.repeat(5000)
+  const w = await begin($, on, { replies: ['Fix it.'], rows: [row('user', 'a'.repeat(900)), row('assistant', long)] })
+  w.setBox('fix it now')
+  await improveKey($, w)
+  expect(w.calls[0]?.prompt).toContain(long)
+  expect(w.calls[0]?.prompt).toContain('a'.repeat(900))
+  expect(w.calls[0]?.effort).toBe('medium')
+})
+
+test('⌃G says in plain words when the API gave no answer, and keeps the draft', async ($, on) => {
+  const w = await begin($, on, { replies: ['timeout'] })
+  w.setBox('fix login bug')
+  await improveKey($, w)
+  await w.clock.advance(30_000)
+  await w.clock.settle()
+  expect(w.box()).toBe('fix login bug')
+  expect(w.toasts.some(t => t.includes('no answer in 30 s') && t.includes('⌃G tries again'))).toBe(true)
 })
