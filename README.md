@@ -4,7 +4,7 @@ A Claude Code mod that writes ahead of you:
 
 - **While you type:** the rest of your message shows as dim text after the cursor. **Tab** takes it. Typing the same letters keeps it, anything else clears it.
 - **After a reply that asks you something** ("Ship it?", "Want me to open the PR?", "Say 2 for the next one"): your likely answer waits in the empty box. **Tab** takes it, `/suggest` asks for one any time.
-- **⌃G improves your prompt:** the draft becomes, in place, the prompt that gets you what you want. Every name, path and number is kept, what you left open ("it", "that page", a thought that trails off) is finished from the conversation, and what the task needs is added: what to check first, what must stay as it is, what done looks like. A one-line command stays one line. **⌃G again** gives your draft back.
+- **⌃G improves your prompt:** the draft becomes, in place, the prompt that gets you what you want. Every name, path and number is kept, what you left open ("it", "that page", a thought that trails off) is finished from the conversation, and what the task needs is added: where to look first, the cases and angles that belong to it, what makes the result good, how the agent shows that it works. A quick command stays a line or two. **⌃G again** gives your draft back.
 
 Suggestions are written in your own voice: each call shows the model the last 260 prompts you typed (from `~/.claude/history.jsonl`). Words you have sent before at the same place (twice or more, or one prompt you are plainly typing again) are filled at once from that history, with no wait.
 
@@ -35,7 +35,7 @@ Start a new session and run `/ahead`. If the command is unknown, the mod did not
 
 ## Speed and cost
 
-Measured in a live session (Claude Code 2.1.341, Haiku 4.5): a suggestion shows 0.5 to 1.3 s after a word, often while you type on (median answer 0.7 s), and at once when it comes from your history. The next-prompt suggestion after a reply takes about 0.7 s, ⌃G takes about 3 s on a real draft with Sonnet 5.5 (it starts writing in under a second, and the status line counts the words as they come) and about 1.5 s with Haiku 4.5.
+Measured in a live session (Claude Code 2.1.341, Haiku 4.5): a suggestion shows 0.5 to 1.3 s after a word, often while you type on (median answer 0.7 s), and at once when it comes from your history. The next-prompt suggestion after a reply takes about 0.7 s, ⌃G takes about 3.5 s on a real draft with Sonnet 5.6 (it usually starts writing in under a second, and the status line counts the words as they come) and about 2.7 s with Haiku 5.5.
 
 Calls go only where a reply can be used: right after a space (the reply covers the whole next word), or once you pause for 120 ms mid-word, never while a call on its way can still answer the word you are typing. Replies stream in and are drawn as whole words arrive, from the second word on, and a reply your next letters rule out is dropped at its first wrong word.
 
@@ -66,11 +66,11 @@ On about 300 real turns, the guessed next message was right about 1 time in 6 wh
 
 ## Privacy
 
-Everything goes to Anthropic through Claude Code's own client and login, as your prompts already do: your last 260 typed prompts (any that look like a key or token are left out), the last 8 messages of the session and the end of the last reply (⌃G reads further back: the last 12 messages and the last 6,000 characters of the reply). Drafts that look like they hold a key are not sent, and keys in the conversation are hidden first: this catches known key formats and long random runs, not every possible secret. `/suggest` sends the whole conversation, as a normal turn does. To know your ⌃G rewrites again, the mod keeps a number made from each, never the text. The debug log (off by default) writes your drafts to `~/.claude/prompt-ahead-debug/` in plain text.
+Everything goes to Anthropic through Claude Code's own client and login, as your prompts already do: your last 260 typed prompts (any that look like a key or token are left out), the last 8 messages of the session and the end of the last reply (⌃G reads further back: your last 12 messages and the agent's replies between them, the last 6,000 characters of the newest and 1,500 of the five before it). Anything that looks like a key is hidden before a draft or the conversation is sent. ⌃G sends a numbered stand-in and puts the original back in the rewrite, so a sheet link or a long id never stops it. This catches known key formats and long random runs, not every possible secret. `/suggest` sends the whole conversation, as a normal turn does. To know your ⌃G rewrites again, the mod keeps a number made from each, never the text. The debug log (off by default) writes your drafts to `~/.claude/prompt-ahead-debug/` in plain text.
 
 ## Requirements
 
-- A Claude Code build with mods (hooks modules, an early access API that can change between releases). Checked with `claude plugin validate` and `claude plugin test` (67 tests) on 2.1.341.
+- A Claude Code build with mods (hooks modules, an early access API that can change between releases). Checked with `claude plugin validate` and `claude plugin test` (79 tests) on 2.1.357.
 
 ## Settings
 
@@ -83,7 +83,7 @@ Everything goes to Anthropic through Claude Code's own client and login, as your
 | Model | `claude-haiku-4-5` | Model for the while-you-type suggestions. |
 | Fallback model | `claude-haiku-5-5` | Used for the rest of the session once the model above is refused. |
 | Calls per minute | 40 | Suggestion calls a minute once the first 30 are spent (6 to 90). Lower it if `/ahead` shows unanswered calls, raise it if suggestions feel sparse. |
-| Prompt improver model | `claude-haiku-4-5` | Model for ⌃G. `claude-sonnet-5-5` finishes and completes the prompt, in about 3 s; Haiku 4.5 is quicker and mostly tidies. Haiku 4.5 steps in when the model is refused or has not begun after 3 s. |
+| Prompt improver model | `claude-haiku-5-5` | Model for ⌃G. `claude-sonnet-5-6` writes the best prompts, in about 3.5 s; Haiku 5.5 is quicker and cheaper, and drops a detail more often. Haiku 5.5 steps in when the model is refused or has not begun after 4.5 s. |
 | Debug log | off | Writes the log described below. |
 
 **Claude Code's own suggestions.** If they are on, you have two sources for the empty box. The mod starts its own right after each turn and drops it when Claude Code's arrives first, so you pay for both. Pick one:

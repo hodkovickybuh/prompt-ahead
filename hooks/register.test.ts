@@ -1,7 +1,7 @@
 import type { FsEntry, On, PromptEditInput, PromptEditResult, SessionMessage } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { enough, whole, printOf, hasSecret, hideSecrets, plainDashes, keepsAttachments, isOnlyAttachments, refilled, clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, isOff, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
+import { enough, whole, printOf, hasSecret, hideSecrets, plainDashes, keepTags, standIns, conversation, improvePrompt, isOnlyAttachments, refilled, clean, COMMAND, covers, isAsking, fromHistory, IMPROVE, IMPROVE_SYSTEM, isAskable, isNotRewrite, messagePart, judge, NEXT_TASK, ON_DEMAND_PROMPT, parse, isOff, parsePartial, readContext, readHistory, SUGGEST, SYSTEM, TAKE, userPrompt } from './register'
 
 const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
@@ -521,10 +521,14 @@ test('after Tab it asks at once for what comes next', async ($, on) => {
   expect(w.calls[1]?.prompt).toContain('<message>run the <|cursor|></message>\nThe next word starts with "tests".')
 })
 
-test('a draft that holds a key is never sent', async ($, on) => {
+test('a key in the draft is never sent, and the suggestions go on without it', async ($, on) => {
   const w = await begin($, on, { replies: ['tests'] })
-  await w.key(type('use FAKE_TOKEN_FOR_TESTS_0123456789abc', ' '))
+  await w.key(type('use FAKE_TOKEN_FOR_TESTS_0123456789ab', 'c'))
   expect(w.calls.length).toBe(0)
+  await w.key(type('use FAKE_TOKEN_FOR_TESTS_0123456789abc', ' '))
+  expect(w.calls.length).toBe(1)
+  expect(w.calls[0]?.prompt).toContain('<message>use [hidden] <|cursor|></message>')
+  expect(w.calls[0]?.prompt).not.toContain('FAKE_TOKEN')
 })
 
 test('parse drops NONE with punctuation and never cuts to a lone space', () => {
@@ -592,11 +596,41 @@ test('⌃G rewrites the draft, and again gives the draft back', async ($, on) =>
   expect(w.box()).toBe('fix login bug n run tests')
 })
 
-test('⌃G strips em and en dashes, and sends no empty draft or key', async ($, on) => {
-  const w = await begin($, on, { replies: ['Ship it \u2014 then check prices \u2013 all of them.'] })
+test('⌃G improves a draft with a sheet link: the id never leaves, and comes back whole', async ($, on) => {
+  const id = '1aB2cD3eF4gH5iJ6kL7mN8oP9qR0sT1uV2wX3yZ4a5b6'
+  const w = await begin($, on, { replies: ['Add the totals row in https://docs.google.com/spreadsheets/d/[Key #1]/edit and check the sums.', 'Add the totals row.'] })
+  const draft = `add totals to https://docs.google.com/spreadsheets/d/${id}/edit`
+  w.setBox(draft)
   await improveKey($, w)
-  expect(w.calls.length).toBe(0)
-  w.setBox('use FAKE_TOKEN_FOR_TESTS_0123456789abc now')
+  expect(w.calls[0]?.prompt).toContain('/spreadsheets/d/[Key #1]/edit')
+  expect(w.calls[0]?.prompt).not.toContain(id)
+  expect(w.box()).toBe(`Add the totals row in https://docs.google.com/spreadsheets/d/${id}/edit and check the sums.`)
+  // A rewrite that forgets it gets it back at the end.
+  await improveKey($, w)
+  await improveKey($, w)
+  expect(w.box()).toBe(`Add the totals row.\n\n${id}`)
+})
+
+test('standIns: one number for each run, the same run the same number, and unknown tags stay', () => {
+  const keys = standIns()
+  const a = 'FAKE_TOKEN_FOR_TESTS_0123456789abc'
+  const b = 'FAKE_TOKEN_FOR_TESTS_9876543210xyz'
+  expect(keys.hide(`${a} ${b} ${a}`)).toBe('[Key #1] [Key #2] [Key #1]')
+  expect(keys.show('[Key #2], [Key #1], [Key #7]')).toBe(`${b}, ${a}, [Key #7]`)
+})
+
+test('conversation: both sides in order, the steps of a reply as one, older replies cut to their end', () => {
+  const row = (role: 'user' | 'assistant', text: string) => ({ role, text, toolUses: [] })
+  const rows = [row('user', 'plan it'), row('assistant', `${'x'.repeat(2000)} old plan`), row('user', 'go'), row('assistant', 'The plan: A, B.'), row('assistant', 'Let me check.')]
+  const text = conversation(rows, said => said)
+  expect(text).toContain('<person>\ngo\n</person>\n<agent>\nThe plan: A, B.\nLet me check.\n</agent>')
+  expect(text.indexOf('plan it')).toBeLessThan(text.indexOf('old plan'))
+  expect(text.length).toBeLessThan(1800)
+  expect(improvePrompt([], 'fix it', said => said)).toBe('<draft>\nfix it\n</draft>')
+})
+
+test('⌃G strips em and en dashes, and sends no empty draft', async ($, on) => {
+  const w = await begin($, on, { replies: ['Ship it \u2014 then check prices \u2013 all of them.'] })
   await improveKey($, w)
   expect(w.calls.length).toBe(0)
   w.setBox('ship it then check prices')
@@ -604,19 +638,19 @@ test('⌃G strips em and en dashes, and sends no empty draft or key', async ($, 
   expect(w.box()).toBe('Ship it, then check prices, all of them.')
 })
 
-test('⌃G: a model that has not begun after 3 s is raced by Haiku, and a second press says it is busy', { options: { improveModel: 'claude-sonnet-5-5' } }, async ($, on) => {
-  const w = await begin($, on, { replies: ['never', 'Fix the login bug.'], stall: 'claude-sonnet-5-5' })
+test('⌃G: a model that has not begun after 4.5 s is raced by Haiku, and a second press says it is busy', { options: { improveModel: 'claude-sonnet-5-6' } }, async ($, on) => {
+  const w = await begin($, on, { replies: ['never', 'Fix the login bug.'], stall: 'claude-sonnet-5-6' })
   w.setBox('fix login bug')
   await improveKey($, w)
-  expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-5'])
+  expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-6'])
   await improveKey($, w)
   expect(w.toasts.some(t => t.includes('still improving'))).toBe(true)
-  await w.clock.advance(2900)
+  await w.clock.advance(4400)
   await w.clock.settle()
-  expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-5'])
+  expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-6'])
   await w.clock.advance(100)
   await w.clock.settle()
-  expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-5', 'claude-haiku-4-5'])
+  expect(w.calls.map(c => c.model)).toEqual(['claude-sonnet-5-6', 'claude-haiku-5-5'])
   expect(w.box()).toBe('Fix the login bug.')
 })
 
@@ -736,10 +770,10 @@ test('hasSecret: keys are caught, paths, links and names are not', () => {
     expect(hasSecret(`look at ${text} please`)).toBe(false)
 })
 
-test('⌃G leaves the draft when the rewrite was cut off or lost a paste', async ($, on) => {
-  expect(keepsAttachments('fix [Image #1] like [Pasted text #2 +20 lines]', 'Fix [Image #1] like [Pasted text #2 +20 lines].')).toBe(true)
-  expect(keepsAttachments('fix [Image #1]', 'Fix the image.')).toBe(false)
-  const w = await begin($, on, { replies: ['Fix the first half of'], outputTokens: 2000 })
+test('⌃G leaves the draft when the rewrite was cut off, and puts back a paste it lost', async ($, on) => {
+  expect(keepTags('fix [Image #1] like [Pasted text #2 +20 lines]', 'Fix [Image #1] like [Pasted text #2 +20 lines].')).toBe('Fix [Image #1] like [Pasted text #2 +20 lines].')
+  expect(keepTags('fix [Image #1]', 'Fix the image.')).toBe('Fix the image.\n\n[Image #1]')
+  const w = await begin($, on, { replies: ['Fix the first half of'], outputTokens: 4000 })
   w.setBox('fix all of it')
   await improveKey($, w)
   expect(w.box()).toBe('fix all of it')
@@ -909,7 +943,7 @@ test('⌃G leaves a draft that is only a paste, and asks nothing', async ($, on)
   await improveKey($, w)
   expect(w.calls.length).toBe(0)
   expect(w.box()).toBe('[Pasted text #2 +6 lines]')
-  expect(w.toasts.some(t => t.includes('nothing to improve'))).toBe(true)
+  expect(w.toasts.some(t => t.includes('cannot see inside a paste'))).toBe(true)
   expect(isOnlyAttachments('[Image #2] [Pasted text #1 +6 lines]')).toBe(true)
   expect(isOnlyAttachments('[Image #2] fix this')).toBe(false)
 })
@@ -921,7 +955,7 @@ test('⌃G reads more of the conversation than the calls while typing', async ($
   await improveKey($, w)
   expect(w.calls[0]?.prompt).toContain(long)
   expect(w.calls[0]?.prompt).toContain('a'.repeat(900))
-  expect(w.calls[0]?.effort).toBe('medium')
+  expect(w.calls[0]?.effort).toBe('low')
 })
 
 test('⌃G says in plain words when the API gave no answer, and keeps the draft', async ($, on) => {

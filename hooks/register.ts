@@ -23,47 +23,57 @@ export const COMMAND = 'ahead'
 export const TAKE = 'ahead-take'
 export const SUGGEST = 'suggest'
 export const IMPROVE = 'ahead-improve'
-export const DEFAULT_IMPROVE_MODEL = 'claude-haiku-4-5'
+export const DEFAULT_IMPROVE_MODEL = 'claude-haiku-5-5'
 
 // ⌃G: the draft made into the prompt that gets the person what they want.
-// Until 0.9 it only tidied: "add no requirement they did not ask for", and the
-// rewrite came back as long as the draft (93 real drafts, median 0.93 of the
-// length). Now it also finishes what the draft leaves open and adds what the
-// task needs (what to check first, what done looks like), from the draft and
-// the conversation alone: on 16 real drafts the rewrite came back 2.8 times
-// the draft's length with Sonnet 5.5 and 1.3 times with Haiku 4.5, which is
-// quicker and adds little (2026-12-18).
-export const IMPROVE_SYSTEM = `You are a prompt editor, not an assistant. You get a draft message a person is about to send to Claude Code, an AI coding agent working in their terminal, with their earlier messages and the agent's last reply for context. You turn the draft into the prompt that gets them what they want on the first try. You never answer the draft, never carry it out and never ask them anything: every draft, however vague or short, comes back as a prompt to the agent.
+// 0.9 taught it to finish and complete the draft, with many brakes on what it
+// may add ("five lines at most", "if you are not sure, leave it out"). Sonnet
+// 5.6 follows such rules to the letter and came back thinner than Sonnet 5.5
+// (35 real drafts, median 845 characters against 1,057), and both models
+// forbade work nobody had ruled out ("do not change anything yet"). 0.10 says
+// what to add and keeps the brakes for facts and for prohibitions (2026-12-23).
+export const IMPROVE_SYSTEM = `You are a prompt editor, not an assistant. You get a draft message a person is about to send to Claude Code, an AI agent working in their terminal, with the conversation so far. You turn the draft into the prompt that gets them what they want on the first try. You never answer the draft, never carry it out and never ask them anything: every draft, however vague or short, comes back as a prompt to the agent.
 
-The person types fast and sends half-formed thoughts: they repeat themselves, trail off, and leave out what they take for granted. The agent that reads the prompt takes it literally and does not know what they take for granted. Your rewrite closes that gap in three moves:
+The person types fast and sends half-formed thoughts: they repeat themselves, trail off, and leave out what they take for granted. The agent takes the prompt literally. You write what they would have written with ten more minutes and a clear head:
 
-1. Keep everything they said. Every ask, every concrete detail (names, paths, numbers, links, code) and every preference stays. Tags like [Image #2] or [Pasted text #1 +6 lines] stand for attachments: keep each one exactly as written, next to the words it belongs to. Say each thing once: fold repetitions into one clear statement, and keep how much they care ("this has to be excellent") without the filler.
+1. Keep everything they said. Every ask, every concrete detail (names, paths, numbers, links, code), every preference and every reason stays, with the meaning and the strength it had. A question stays a question: ask for the answer and what it should cover, not for the work that might follow from it. "Every" stays "every", "1:1" stays "1:1", "maybe" stays "maybe", and a command like /review stays as typed. Fold repetitions into one clear statement, and keep how much they care ("this has to be excellent"). Tags like [Image #2], [Pasted text #1 +6 lines] or [Key #1] stand for things you cannot see: keep each one exactly as written, next to the words it belongs to, and say nothing about what is in it beyond what they say. Stray letters that are no word are typing slips: drop them.
 
-2. Finish what they left open. Where the draft points at something ("it", "this", "that thing", "like before") or leans on the conversation, name what they mean, with the exact names the conversation uses. Where a thought stops halfway, complete it the way the draft and the conversation point. Bring in what was said earlier only where the draft points at it or depends on it: an old topic the draft does not touch stays out. Where they ask several things at once, separate them and put them in the order the agent should do them.
+2. Finish what they left open. Where the draft points at something ("it", "this", "that thing", "like before", "what we said"), find it in the conversation and name it, with the exact names used there. When they point at a plan or a list, spell out its open items. Where a thought stops halfway, complete it the way the draft and the conversation point. An old topic the draft does not touch stays out. Several asks at once: separate them and put them in the order the agent should do them.
 
-3. Add what makes the prompt work, and only what they would nod at: the goal behind the ask when it is plain from the draft or the conversation, what to look at or check before changing anything, what must stay as it is, and what done looks like (how the agent shows that it works, and what it reports back). These come from the task itself. Never invent a fact: no file, name, number, tool, deadline or requirement that the draft and the conversation do not hold. A name or a term they use stays as they wrote it: never add what you think it means. If you are not sure they would want it, leave it out.
+3. Add what the task needs. This is where the rewrite earns its place: one that only tidies their words has failed. Think about what someone very good at exactly this task would want settled before starting, and write that in:
+- the goal behind the ask, when it is plain
+- where to look first, and what to find out before acting
+- the parts of the job they did not list but would miss if they were left out: the cases, places, states or angles that belong to this task
+- what makes the result good rather than just finished, in terms this task can be judged by
+- what the agent checks at the end, and what it shows or tells them
+Make each addition specific to this task, so that it would make no sense in another prompt. "Test it thoroughly" is filler, "try it with an empty file and one over 1 GB" is an addition. This holds for every kind of ask: research, writing, a decision or a question about life needs its angles and its form of answer spelled out as much as code needs its tests.
 
-Size it to the task. A short command or answer stays short: one line in, one line out. A real task becomes one or two plain sentences that say what they want and why, then a short list of the specifics when there are several (five lines at most), then a line or two on how to verify. Every added line has to change what the agent does: one that only sounds thorough goes. No headings, no bold, no preamble, no explanation of what you changed.
+Three limits on what you add. Scope: every addition makes the thing they asked for come out right, none starts another job. A fix to one page does not become a review of all pages, and work the conversation planned for later stays there, unless they ask for everything. Facts: no file, name, number, tool, deadline or finding that the draft and the conversation do not hold. When something has to be found out, tell the agent to find it out. A name or a term they use stays as they wrote it: never add what you think it means, and never claim they saw or did something they did not mention. Prohibitions: do not hold the agent back from work they want done. "Do not change anything yet", "wait for my approval" or "only report" goes in only when they or the conversation said so. Never soften or rule out something they asked for: what the agent will and will not do is between the two of them.
 
-Write it as them: first person, direct, telling the agent what to do ("I want...", "Check...", "Do not..."). Never "you need to" about them, never "the user". Keep the language the draft is in. Fix spelling and grammar. Never use a dash as punctuation (no em dash, no en dash, no " - "): use commas, periods or parentheses.
+Size it to the task. A quick command or an answer to the agent stays one or two lines, with what it points at named. A real task usually takes 100 to 200 words, and more only when the draft itself is long: a few plain sentences that say what they want and why, then three to six specifics as a list, then how to verify and what to report. No headings, no bold, no preamble, no explanation of what you changed.
 
-Examples of the size, not of the wording:
-<draft>fix it</draft> → Fix it.
+Write it as them: first person, direct, telling the agent what to do ("I want...", "Check..."). Never "you need to" about them, never "the user". Keep the language the draft is in. Fix spelling and grammar. Never use a dash as punctuation (no em dash, no en dash, no " - "): use commas, periods or parentheses.
+
+Examples of the size and of what to add, not of the wording:
 <draft>yes merge</draft> → Yes, merge it.
-<draft>is everything working?? i see the button but cant click it</draft> → Is everything working? I can see the button but I can't click it. Find out why the click does nothing, fix it, and confirm that it works before you tell me it is done.
-<draft>can u check why tests fail on ci and fix pls dont touch the api</draft> → Check why the tests are failing on CI and fix the cause. Do not change the API. Run the tests again afterwards and show me the result.
-<draft>the page looks bad on phone.. like the cards are all over the place and the text is tiny, make it good, it has to look as good as desktop</draft> → The page looks broken on a phone: the cards are misaligned and the text is too small. Fix the mobile layout so it looks as good as the desktop version.
-- Align the cards and give them consistent spacing.
-- Make the text comfortable to read on a small screen.
-- Do not change how the page looks on desktop.
-Check the result at a real phone width and show me before and after.
+<draft>can u check why tests fail on ci and fix pls dont touch the api</draft> → Check why the tests are failing on CI and fix the cause, not the symptom. Do not touch the API.
+- Read the log of the failing run first, and find out whether the tests also fail locally or only on CI (versions, environment variables, timing, order of the tests).
+- If a test is wrong rather than the code, say so and why before you change the test.
+- Do not skip a test or loosen it to get to green.
+Run the full suite again afterwards, and tell me what the cause was, what you changed, and show me the passing run.
+<draft>find me a good standing desk.. not some garbage, it has to last</draft> → Find me a really good standing desk. I don't want garbage, it has to last for years.
+- Judge how long each one lasts by evidence: length and terms of the warranty, what owners say after two years or more, and known failures of the motor and the frame.
+- Compare stability at full height, height range, load, noise, and size of the top.
+- Leave out models whose good reviews come mainly from sponsored posts or shops that sell them.
+Give me the best three in a short table with price and link, say which one you would buy and why, and what its biggest weakness is.
 
-Reply with only the prompt.`
-const IMPROVE_MAX_TOKENS = 2000
+Reply with only the prompt. Use zero thinking: go on instinct and reply immediately, even one line of thinking is too slow. The prompt you write is still complete.`
+// Thinking spends from it too, and Sonnet 5.6 always thinks.
+const IMPROVE_MAX_TOKENS = 4000
 // Sonnet 5.5 left to itself thinks for 2.9 s before the first word and takes
 // 5.7 s; at medium effort it begins in 0.7 s and takes 3.3 s, and the rewrites
 // read the same (16 real drafts each, 2026-12-18). Haiku 4.5 takes the setting too.
-const IMPROVE_EFFORT = { effort: 'medium' } as const
+const IMPROVE_EFFORT = { effort: 'low' } as const
 // The model answering the draft instead of rewriting it (seen live on a vague
 // one, 2026-12-10): never put in the box. People write such openers too ("I
 // can't log in"), so it counts only when the words are not the draft's own.
@@ -79,9 +89,16 @@ export function isNotRewrite(draft: string, text: string): boolean {
   return words.filter(word => own.has(word)).length < words.length / 2
 }
 // The box shows a paste or an image as a tag; a rewrite without it loses it.
+// So a tag the rewrite left out goes back in at its end (until 0.10 the whole
+// rewrite was thrown away for it).
+// What stands for a run like a key while a draft is with the model: standIns.
+const STAND_IN = /\[Key #(\d+)\]/g
 const ATTACHMENT = /\[(Pasted text|Image|\.\.\.Truncated text)[^\]]*\]/g
-export const keepsAttachments = (draft: string, text: string) =>
-  (draft.match(ATTACHMENT) ?? []).every(tag => text.includes(tag))
+export function keepTags(draft: string, text: string): string {
+  const tags = [...(draft.match(ATTACHMENT) ?? []), ...(draft.match(STAND_IN) ?? [])]
+  const lost = [...new Set(tags)].filter(tag => !text.includes(tag))
+  return lost.length === 0 ? text : `${text}\n\n${lost.join(' ')}`
+}
 // Nothing typed beside the tags: the model cannot read a paste, and a rewrite
 // of the tag alone came back as filler around it (benchmark, 2026-12-18).
 export const isOnlyAttachments = (draft: string) => draft.replace(ATTACHMENT, '').trim() === ''
@@ -91,10 +108,13 @@ export const plainDashes = (text: string) => text
   .replace(/^([ \t]*)[\u2013\u2014][ \t]*/gm, '$1- ')
   .replace(/[ \t]*[\u2013\u2014][ \t]*/g, ', ')
 const IMPROVE_TIMEOUT_MS = 30_000
-// Sonnet 5.5 begins its rewrite within about 1 s (benchmark, 2026-12-18) but
-// now and then stalls for 7 to 30 s (debug log, 2026-12-11 to 12-15). When
-// nothing of it has come after this long, Haiku 4.5 races it.
-const IMPROVE_HEDGE_MS = 3000
+// Sonnet 5.6 at low effort began 34 of 34 rewrites within 4 s, half of them
+// within 0.9 s (2026-12-23), but a model now and then stalls for 7 to 30 s
+// (debug log, 2026-12-11 to 12-15). When nothing of it has come after this
+// long, the fast model races it. At 3 s the fast one took over real drafts
+// that Sonnet had only just not begun, and it wrote the worse rewrite 34 times
+// in 34.
+const IMPROVE_HEDGE_MS = 4500
 export const DEFAULT_MODEL = 'claude-haiku-4-5'
 const DEFAULT_FALLBACK = 'claude-haiku-5-5'
 
@@ -135,9 +155,11 @@ export const isAsking = (reply: string) => ASKS.test(reply.slice(-300))
 // The context the benchmark sent: the last 8 prompts, 300 characters each,
 // and the last 1,200 characters of the assistant's last reply.
 const TYPING_CONTEXT = { earlier: 8, earlierChars: 300, replyChars: 2000 }
-// ⌃G is one call a draft, not one a word: it reads more of the conversation,
-// which is where it finds what "it" and "that page" stand for.
-const IMPROVE_CONTEXT = { earlier: 12, earlierChars: 1200, replyChars: 6000 }
+// ⌃G is one call a draft, not one a word: it reads the conversation in order,
+// both sides, which is where it finds what "it" and "what we said" stand for.
+// Until 0.10 it saw of the agent only the last text, often one line on the way
+// ("let me check the log"), and nothing of the plan they were talking about.
+const IMPROVE_CONTEXT = { turns: 12, personChars: 1200, agentTurns: 6, agentChars: 1500, lastAgentChars: 6000 }
 const MIN_DRAFT = 3
 const MAX_FRAGMENT = 40
 // Only the end of a long draft (a pasted log, say) goes in each call.
@@ -213,6 +235,19 @@ const SECRET = new RegExp([
 ].join('|'))
 export const hasSecret = (text: string) => SECRET.test(text)
 export const hideSecrets = (text: string) => text.replace(new RegExp(SECRET.source, 'g'), '[hidden]')
+// ⌃G never refuses a draft over a run like a key: of 293 real prompts that
+// held one, 285 were a sheet link, a file name or an id (2026-12-23). Each run
+// leaves as a numbered stand-in and is put back in the rewrite, on this side.
+export function standIns(): { hide: (text: string) => string; show: (text: string) => string } {
+  const held: string[] = []
+  return {
+    hide: text => text.replace(new RegExp(SECRET.source, 'g'), run => {
+      if (!held.includes(run)) held.push(run)
+      return `[Key #${held.indexOf(run) + 1}]`
+    }),
+    show: text => text.replace(STAND_IN, (tag, at: string) => held[Number(at) - 1] ?? tag),
+  }
+}
 
 // The engine's suggestion prompt (2.1.291), so the empty-box suggestion
 // answers as the engine's own would; moved here from suggestion-fallback.
@@ -328,6 +363,35 @@ export function readContext(rows: readonly SessionMessage[], limits = TYPING_CON
   return { earlier, reply: hideSecrets(last?.text.trim() ?? '').slice(-limits.replyChars) }
 }
 
+// The conversation as ⌃G reads it: both sides in order. All the agent wrote
+// between two messages of the person counts as one reply, its end kept.
+export function conversation(rows: readonly SessionMessage[], hide: (text: string) => string, limits = IMPROVE_CONTEXT): string {
+  const turns: { who: 'person' | 'agent'; text: string }[] = []
+  for (const row of rows) {
+    if (row.role === 'user' && row.toolResults?.length) continue
+    const text = (row.role === 'user' ? row.text.replace(TAG_BLOCK, '') : row.text).trim()
+    if (text === '' || (row.role === 'user' && NOT_TYPED.test(text))) continue
+    const last = turns.at(-1)
+    if (row.role === 'assistant' && last?.who === 'agent') last.text += `\n${text}`
+    else turns.push({ who: row.role === 'user' ? 'person' : 'agent', text })
+  }
+  const nth = { person: 0, agent: 0 }
+  const kept: string[] = []
+  for (const { who, text } of turns.reverse()) {
+    nth[who] += 1
+    if (nth.person > limits.turns) break
+    if (who === 'agent' && nth.agent > limits.agentTurns) continue
+    const said = hide(text)
+    const cut = who === 'person' ? said.slice(0, limits.personChars) : said.slice(-(nth.agent === 1 ? limits.lastAgentChars : limits.agentChars))
+    kept.push(`<${who}>\n${cut}\n</${who}>`)
+  }
+  return kept.length === 0 ? '' : `<conversation>\n${kept.reverse().join('\n')}\n</conversation>`
+}
+
+// What ⌃G sends: the conversation, then the draft.
+export const improvePrompt = (rows: readonly SessionMessage[], draft: string, hide: (text: string) => string) =>
+  [conversation(rows, hide), `<draft>\n${hide(draft)}\n</draft>`].filter(part => part !== '').join('\n\n')
+
 // An empty context tag left in confused the model, so absent ones are left out.
 export function userPrompt(context: Context, draft: string): string {
   return [...contextParts(context), messagePart(draft)].join('\n\n')
@@ -336,7 +400,8 @@ export function userPrompt(context: Context, draft: string): string {
 export function messagePart(draft: string): string {
   const split_ = split(draft)
   const fragment = split_.fragment
-  const base = split_.base.length > MAX_DRAFT_SENT ? `…${split_.base.slice(-MAX_DRAFT_SENT)}` : split_.base
+  const typed = hideSecrets(split_.base)
+  const base = typed.length > MAX_DRAFT_SENT ? `…${typed.slice(-MAX_DRAFT_SENT)}` : typed
   const word = fragment === '' ? '' : `\nThe next word starts with ${JSON.stringify(fragment)}.`
   return `<message>${base}<|cursor|></message>${word}`
 }
@@ -599,7 +664,9 @@ function note(s: State, line: string): void {
 
 function log(s: State, event: Record<string, unknown>): void {
   if (s.log === undefined) return
-  s.log.lines.push(JSON.stringify({ at: new Date().toISOString(), ...event }))
+  // No key reaches the disk. A dated model id is long enough to pass for one.
+  const line = JSON.stringify({ at: new Date().toISOString(), ...event }, (name, value) => (typeof value === 'string' && name !== 'model' ? hideSecrets(value) : value))
+  s.log.lines.push(line)
   s.log.isDirty = true
 }
 
@@ -666,9 +733,11 @@ function paint(s: State, box: PromptEditResult, rest: string, was?: Ghost): Prom
 // those, and no model guesses them); never one that holds something like a
 // key or a token, which is not sent.
 export function isAskable(text: string): boolean {
-  if (text.trim().length < MIN_DRAFT || /^\s*[/!]/.test(text) || SECRET.test(text)) return false
+  if (text.trim().length < MIN_DRAFT || /^\s*[/!]/.test(text)) return false
   const { fragment } = split(text)
-  return !/^[@/~.]/.test(fragment) && !fragment.includes('://') && fragment.length <= MAX_FRAGMENT
+  // A run like a key earlier in the draft is hidden (messagePart), not a reason
+  // to go quiet: it is a sheet link or an id 97 times in 100.
+  return !SECRET.test(fragment) && !/^[@/~.]/.test(fragment) && !fragment.includes('://') && fragment.length <= MAX_FRAGMENT
 }
 
 async function loadHistory($: EngineInterface, s: State): Promise<void> {
@@ -1124,7 +1193,7 @@ async function suggestAfterTurn($: EngineInterface, s: State, seq: number): Prom
   await propose($, s, text, 'after a turn', ms)
 }
 
-type RewriteRequest = { system: string; prompt: string; maxTokens: number; timeoutMs: number; effort: 'medium' }
+type RewriteRequest = { system: string; prompt: string; maxTokens: number; timeoutMs: number; effort: 'low' }
 
 // The chosen model, raced by the fast one when it fails, or when nothing of
 // its reply has come after IMPROVE_HEDGE_MS. Timed to the first words, not the
@@ -1187,15 +1256,14 @@ async function improve($: EngineInterface, s: State): Promise<void> {
   }
   const draft = box.text.trim()
   if (draft === '') return void $.ui.toast('prompt-ahead: type a prompt first, then ⌃G improves it')
-  if (SECRET.test(draft)) return void $.ui.toast('prompt-ahead: not sent, the draft looks like it holds a key')
-  if (isOnlyAttachments(draft)) return void $.ui.toast('prompt-ahead: nothing to improve yet, say what to do with the paste and press ⌃G again')
+  if (isOnlyAttachments(draft)) return void $.ui.toast('prompt-ahead: ⌃G cannot see inside a paste or an image. Say what to do with it, or paste the text a second time to open it up, then press ⌃G again')
   s.isImproving = true
   for (const entry of s.inflight) entry.controller.abort()
   // A hold: the calls while typing found the API slow or silent just now.
   void $.ui.status((await $.clock.now()) < s.hold.until ? '✦ improving your prompt… (the API is slow right now)' : '✦ improving your prompt…')
   try {
-    const context = readContext(await $.session.messages().catch(() => []), IMPROVE_CONTEXT)
-    const prompt = [...contextParts(context), `<draft>\n${draft}\n</draft>`].join('\n\n')
+    const keys = standIns()
+    const prompt = improvePrompt(await $.session.messages().catch(() => []), draft, keys.hide)
     const startedAt = await $.clock.now()
     const request: RewriteRequest = { system: IMPROVE_SYSTEM, prompt, maxTokens: IMPROVE_MAX_TOKENS, timeoutMs: IMPROVE_TIMEOUT_MS, ...IMPROVE_EFFORT }
     // The status line counts the words as they come: it is seen to be working.
@@ -1213,12 +1281,11 @@ async function improve($: EngineInterface, s: State): Promise<void> {
       return void $.ui.toast(`prompt-ahead: could not improve it (${why}). Your draft is as you left it, ⌃G tries again`)
     }
     // No em or en dashes, held even when the model slips.
-    const text = plainDashes(reply.text.trim())
+    const said = plainDashes(reply.text.trim())
+    const text = said === '' ? '' : keys.show(keepTags(keys.hide(draft), said))
     log(s, { event: 'improve', model: reply.model, draft, improved: text, ms })
     if (reply.usage.output_tokens >= IMPROVE_MAX_TOKENS)
       return void $.ui.toast('prompt-ahead: the draft is too long to rewrite whole, so it was left as it is')
-    if (!keepsAttachments(draft, text))
-      return void $.ui.toast('prompt-ahead: the rewrite lost a pasted text or an image, so your draft was left as it is')
     if (text === '' || isNotRewrite(draft, text))
       return void $.ui.toast('prompt-ahead: the model answered instead of rewriting, so your draft was left as it is')
     if ((await $.prompt.read()).text !== box.text)
